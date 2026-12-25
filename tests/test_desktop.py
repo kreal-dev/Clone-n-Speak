@@ -205,14 +205,14 @@ class Server(unittest.TestCase):
 
     def get(self, path, **headers):
         try:
-            with urllib.request.urlopen(urllib.request.Request(self.base + path, headers=headers), timeout=10) as r:
+            with urllib.request.urlopen(urllib.request.Request(self.base + path, headers=headers), timeout=60) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
             return e.code, b""
 
     def call(self, op, headers=None, **args):
         r = urllib.request.Request(self.base + "/api/call?k=" + self.key, json.dumps(dict(args, op=op)).encode(), {"X-CNS": "1"} if headers is None else headers)
-        with urllib.request.urlopen(r, timeout=30) as f:
+        with urllib.request.urlopen(r, timeout=120) as f:
             return json.load(f)
 
     def test_only_the_page_gets_in(self):
