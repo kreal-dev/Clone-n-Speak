@@ -11,6 +11,17 @@ DFN_SHA = {
     "linux-arm": "14e02a1c0028f3ca0bdf83b62b3336e56ba0556894ef295a95e8573f06557166",
 }
 
+def sound():
+    """The sounddevice module. On Linux PortAudio may be the copy packed with the app ($CNS_PORTAUDIO) when the system has none."""
+    lib = os.environ.get("CNS_PORTAUDIO")
+    if lib and os.path.isfile(lib):
+        import ctypes.util
+        find = ctypes.util.find_library
+        ctypes.util.find_library = lambda name: find(name) or (lib if name == "portaudio" else None)
+    import sounddevice
+    return sounddevice
+
+
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
 
 

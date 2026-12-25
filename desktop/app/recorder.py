@@ -6,7 +6,8 @@ import time
 
 class Recorder:
     def __init__(self, limit, on_level):
-        import sounddevice as sd
+        import media
+        sd = media.sound()
         self.limit, self.on_level, self.parts, self.cut = limit, on_level, [], False
         self.frames, self.sent, self.full = 0, 0.0, threading.Event()
         try:

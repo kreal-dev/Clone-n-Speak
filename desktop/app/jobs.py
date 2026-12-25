@@ -3,13 +3,13 @@ import collections
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 import traceback
 import uuid
 
 import models
+import runtime
 from store import ENGINE, SOURCES, folder, read_json, support, write_json
 
 NO_WINDOW = models.NO_WINDOW
@@ -28,6 +28,7 @@ def engine_env(settings, lang):
     env = dict(os.environ, OV_LANG=lang, CNS_SOURCES=SOURCES, CNS_DEVICE=settings["device"], CNS_BIN_DIR=folder("bin"),
                HF_HUB_CACHE=models.hub_cache(settings), HF_HUB_DISABLE_TELEMETRY="1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
                TOKENIZERS_PARALLELISM="false")
+    env.pop("PYTHONDONTWRITEBYTECODE", None)   # compiled libraries must be kept: they load several times faster
     if settings["offline"]:
         env.update(OV_OFFLINE="1", HF_HUB_OFFLINE="1")
     return env
@@ -44,9 +45,9 @@ class Engine:
         threading.Thread(target=self._idle, daemon=True).start()
 
     def _start(self):
-        self.proc = subprocess.Popen([sys.executable, os.path.join(ENGINE, "worker_torch.py")], stdin=subprocess.PIPE,
+        self.proc = runtime.popen([runtime.python(), os.path.join(ENGINE, "worker_torch.py")], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                                     env=engine_env(self.settings, self.lang()), cwd=support(), **NO_WINDOW)
+                                     env=engine_env(self.settings, self.lang()), cwd=support())
         p = self.proc
 
         def drain():
@@ -96,7 +97,7 @@ class Engine:
     def kill(self):
         p, self.proc, self.loaded, self.memory = self.proc, None, None, {}
         if p and p.poll() is None:
-            p.kill()
+            runtime.kill(p)
             p.wait(10)
         self.on_state()
 
@@ -152,7 +153,7 @@ class Job:
     def view(self, full=False):
         v = {"id": self.id, "kind": self.kind, "title": self.title, "state": self.state, "progress": self.value, "status": self.status,
              "error": self.error, "created": self.created, "started": self.started, "finished": self.finished, "origin": self.origin,
-             "extra": self.extra, "result": self.result, "canRetry": self.run is not None and self.state not in ACTIVE}
+             "request": self.request, "extra": self.extra, "result": self.result, "canRetry": self.run is not None and self.state not in ACTIVE}
         if full:
             v["log"] = list(self.lines)
         return v

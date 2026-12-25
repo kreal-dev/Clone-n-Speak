@@ -17,8 +17,10 @@ import wave
 
 APP = "CloneNSpeak"
 WINDOWS = os.name == "nt"
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# packed into one file, the app finds the same folders where it was unpacked (see desktop/clonenspeak.spec)
+ROOT = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SOURCES = os.environ.get("CNS_SOURCES") or os.path.join(ROOT, "Sources")
+os.environ["CNS_SOURCES"] = SOURCES
 RESOURCES = os.path.join(ROOT, "Resources")
 ENGINE = os.path.join(ROOT, "desktop", "engine")
 
@@ -142,6 +144,7 @@ DEFAULTS = {
     # models and memory
     "ttsModel": "", "voxModel": "", "asrModel": "", "lora": "", "voxLora": "", "device": "auto", "lowMemory": None,
     "idleUnloadMinutes": 10, "hfCacheDir": "", "hfEndpoint": "", "outputsDir": "", "offline": False,
+    "convert": {}, "realtime": {}, "bridgeConsent": False,
     "apiEnabled": False, "apiPort": 18777, "window": None,
 }
 

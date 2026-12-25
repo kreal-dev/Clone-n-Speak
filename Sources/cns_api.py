@@ -473,6 +473,13 @@ class _Core:
 # ---------------------------------------------------------------- HTTP
 
 class _Server(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"   # on Windows it would let another program take the same port
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
     daemon_threads = True
     request_queue_size = 64
 
@@ -1048,8 +1055,9 @@ class TunnelRunner:
         err = None
         try:
             st = os.lstat(path)
+            mine = os.name == "nt" or (st.st_uid == os.getuid() and not st.st_mode & 0o022 and st.st_mode & 0o100)
             if not (os.path.isabs(path) and os.path.basename(path).startswith(self.PREFIX) and stat.S_ISREG(st.st_mode)
-                    and st.st_uid == os.getuid() and not st.st_mode & 0o022 and st.st_mode & 0o100):
+                    and mine):
                 err = "unsafe_file"
             elif not re.fullmatch(r"[0-9a-f]{64}", sha) or _file_sha256(path) != sha:
                 err = "hash"
@@ -1065,9 +1073,13 @@ class TunnelRunner:
         self.stop()
         args = [path, "tunnel", "--no-autoupdate", "--config", config, "--url", "http://127.0.0.1:%d" % port]
         env = {"HOME": home, "PATH": "/usr/bin:/bin"}
+        extra = {}
+        if os.name == "nt":
+            env = {"USERPROFILE": home, "SYSTEMROOT": os.environ.get("SYSTEMROOT", "C:\\Windows")}
+            extra = {"creationflags": 0x08000000}      # no console window
         try:
             proc = subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+                                    stderr=subprocess.STDOUT, start_new_session=True, close_fds=True, **extra)
         except OSError:
             self.emit({"op": "tunnel_error", "code": "spawn"})
             return
@@ -1096,6 +1108,9 @@ class TunnelRunner:
         with self.lock:
             proc, self.proc = self.proc, None
         if proc is None or proc.poll() is not None:
+            return
+        if os.name == "nt":
+            proc.kill()
             return
         for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2.0)):
             try:

@@ -12,18 +12,26 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 FOOTER = """### Install
-Download **CloneNSpeak-{version}.dmg** and drag the app to Applications. The build is not notarized, so macOS says it “could not verify” the app — remove the quarantine flag and launch it:
 
-```bash
-xattr -dr com.apple.quarantine "/Applications/Clone'n'Speak.app"
-open "/Applications/Clone'n'Speak.app"
-```
+| System | File | First launch |
+| --- | --- | --- |
+| macOS 13+, Apple Silicon | `CloneNSpeak-macOS-v{version}.dmg` | Drag the app onto Applications, then double-click **Allow Clone'n'Speak to open** (not notarized). |
+| Windows 10/11, 64-bit | `CloneNSpeak-Windows-v{version}.exe` | One file, run it. SmartScreen: **More info → Run anyway** (not signed). |
+| Linux, x86-64 | `CloneNSpeak-Linux-v{version}-x86_64.AppImage` | `chmod +x` it, then run it. |
 
-Or: System Settings → Privacy & Security → **Open Anyway**.
-Requires Apple Silicon (M1+) and macOS 13+. Voices, settings and downloaded models from earlier versions are kept.
+Setup opens first: it installs the engine and downloads the models you choose. Voices, settings and models from earlier versions are kept.
+
+On a Mac by hand: `xattr -dr com.apple.quarantine "/Applications/Clone'n'Speak.app"`, or System Settings → Privacy & Security → **Open Anyway**.
 
 ---
-**По-русски:** скачайте DMG и перетащите приложение в «Программы». Если macOS пишет «не удалось подтвердить», выполните две команды выше или нажмите «Системные настройки» → «Конфиденциальность и безопасность» → «Всё равно открыть».
+
+**По-русски.** Скачайте файл для своей системы:
+
+- **macOS:** перетащите приложение в «Программы» и дважды щёлкните **Allow Clone'n'Speak to open** в образе диска. Или «Системные настройки» → «Конфиденциальность и безопасность» → «Всё равно открыть».
+- **Windows:** один файл, просто запустите. Если вмешается SmartScreen — «Подробнее» → «Выполнить в любом случае».
+- **Linux:** сделайте файл исполняемым (`chmod +x`) и запустите.
+
+Сначала откроется «Подготовка»: приложение поставит движок и скачает выбранные модели.
 """
 
 

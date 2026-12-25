@@ -1,6 +1,8 @@
 // Audio Tools and Separation.
 import { L, S, act, active, badge, btn, call, card, check, clock, div, done, drop, fileURL, fill, field, h, head, icon, nav, on, p, pick, play, playBtn, progressLine, saveAs, seg, select, slider, task, toast, wave } from '../core.js';
 import { effectsEditor } from '../effects.js';
+import { importYouTube } from './youtube.js';
+import { engine, engineRow, installing, ready } from '../gate.js';
 
 let input = null, analysis = null, result = null, tab = 'effects', chain = [{ type: 'eq', on: true, params: {} }, { type: 'compressor', on: true, params: {} }];
 let sepInput = null, sepResults = [];
@@ -21,7 +23,7 @@ export function page() {
     fill(inBox, drop(L('Drop a recording or a video here'), L('or click to choose a file; up to 20 minutes'), ([f]) => load(f)),
       input && div('row nowrap', playBtn(fileURL(input.path)), h('div.grow', null, h('div.b.ell', null, input.name), p('muted small', [clock(input.seconds), input.sr / 1000 + ' kHz', input.channels === 1 ? L('mono') : L('stereo')].join(' · ')))),
       input && wave(fileURL(input.path)),
-      div('row', btn(L('Choose file…'), 'folder', choose()), btn(L('Import audio from video…'), 'film', choose(VIDEO)), input && btn(L('Analyze'), 'audio-waveform', async () => { analysis = await task('tools.analyze', { path: input.path }, id => { job = id; }) || null; refreshAnalysis(); })));
+      div('row', btn(L('Choose file…'), 'folder', choose()), btn(L('Import audio from video…'), 'film', choose(VIDEO)), btn(L('From YouTube…'), 'download', async () => { const r = await importYouTube(); if (r) load(r.path); }), input && btn(L('Analyze'), 'audio-waveform', async () => { analysis = await task('tools.analyze', { path: input.path }, id => { job = id; }) || null; refreshAnalysis(); })));
   }
   function refreshAnalysis() {
     fill(anBox);
@@ -112,7 +114,40 @@ export function separator() {
       div('row', btn(L('Download model'), 'download', async () => { if (await task('tools.install', { what: 'separate' }, id => { job = id; })) refresh(); }, 'cta'))],
     field(L('What to keep'), div('row', check(L('Voice only'), keep.vocals, v => { keep.vocals = v; }), check(L('Music only'), keep.music, v => { keep.music = v; })), L('Each result takes one pass of the model.')), st.model_ready && div('row', go), line);
   }
-  fill(root, head(L('Separation'), L('Take the music out of a recording and keep the voice.')), card('audio-lines', L('Input'), null, inBox), card('activity', L('Remove music'), null, work), card('circle-play', L('Result'), null, out));
+  fill(root, head(L('Separation'), L('Take the music out of a recording and keep the voice.')), card('audio-lines', L('Input'), null, inBox), card('activity', L('Remove music'), null, work), card('circle-play', L('Result'), null, out), stemsCard());
   refresh();
   return root;
+}
+
+// Full separation: stems, a cleaner vocal model and reverb removal, each a download of its own.
+const STEMS = [['bs-roformer', 'Quality (Roformer)', ['vocals', 'instrumental']], ['htdemucs', 'Stems (Demucs)', ['vocals', 'instrumental']], ['dereverb-anvuew', 'Remove reverb', []]];
+const STEM = { vocals: 'Vocals', instrumental: 'Instrumental', drums: 'Drums', bass: 'Bass', other: 'Other', dry: 'Without reverb', reverb: 'Reverb only' };
+const full = { model: 'bs-roformer', stems: 'all', fmt: 'wav', job: null, made: null };
+
+function stemsCard() {
+  const body = div('col'), out = div('col'), line = progressLine(() => S.jobs.find(j => j.id === full.job));
+  body.style.gap = out.style.gap = '12px';
+  const results = () => fill(out, full.made?.map(r => div('col', div('row nowrap', h('b.grow', null, L(STEM[r.stem] || r.name)), btn(L('Save as…'), 'download', () => saveAs(r.path, r.name), 'sm'), btn('', 'folder', () => act('reveal', { path: r.path }), 'sm', L('Show in Finder'))), takeRow(r.path, r.seconds, wavOk(r.path)))));
+  let sig = '';
+  const show = () => {
+    const id = 'stems-' + full.model, now = [full.model, engine(id).state, !!installing(id), active(S.jobs.find(j => j.id === full.job))].join();
+    if (now === sig) return;
+    sig = now;
+    const parts = STEMS.find(m => m[0] === full.model)[2];
+    if (full.stems !== 'all' && !parts.includes(full.stems)) full.stems = 'all';
+    const go = btn(L('Separate'), 'layers', async () => {
+      if (!sepInput) return toast(L('Choose an audio file to process.'), true);
+      full.made = null; results();
+      const r = await task('stems.start', { path: sepInput.path, model: full.model, stems: full.stems, fmt: full.fmt }, id => { full.job = id; sig = ''; show(); });
+      if (r) full.made = r.outputs;
+      sig = ''; if (body.isConnected) { show(); results(); }
+    }, 'cta');
+    fill(body, p('muted', L('Splits a song into its parts or takes the echo out of a voice. Uses the file chosen above.')), field(L('Model'), seg(STEMS.map(([m, t]) => [m, L(t)]), full.model, v => { full.model = v; show(); })),
+      ready(id) ? [p('muted small', L(engine(id).details)), div('cols', parts.length > 0 && field(L('Output'), select([['all', L('All stems')], ...parts.map(s => [s, L(STEM[s])])], full.stems, v => { full.stems = v; }), L('Instrumental is everything except the voice.')),
+        field(L('File format'), select([['wav', 'WAV'], ['flac', 'FLAC']], full.fmt, v => { full.fmt = v; }))), div('row', go)] : engineRow(engine(id)), line);
+  };
+  const el = card('layers', L('Full separation'), null, body, out);
+  on('engines job', el, show);
+  show(); results();
+  return el;
 }

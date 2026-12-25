@@ -1,19 +1,33 @@
 # Changelog
 
-## Windows and Linux 2.2.0 (not released yet)
+## 3.0.0
 
-**Clone'n'Speak runs on Windows and Linux** (`desktop/`, see `desktop/README.md`)
-- The Mac app's interface, palettes, Russian and English, in a window of its own. Voices, moods, text preparation, style
-  sliders, effects, presets, Auto-improve, accent removal, pronunciation training, Audio Tools, music removal, batch
-  speech, jobs and the local API work as on a Mac. Voice folders move between the systems without cloning again.
-- The engine is `Sources/worker.py` itself: `desktop/engine/worker_torch.py` replaces only what touches MLX (OmniVoice and
-  the likeness model on PyTorch, Whisper on CTranslate2).
-- **VoxCPM2 is the second engine**: a new voice from a description, a cloned voice that follows an instruction, an exact
-  copy that continues the sample, 48 kHz, playback while it is still speaking.
-- **Training**: a VoxCPM2 LoRA from your own recordings; it fits a 12 GB card (7.6 GB measured) and can be continued.
-- **Subtitles** for any take, with the time of every word (SRT, VTT, JSON).
-- Not there yet: Convert, Realtime, Voice Blender, Plugins, Bridge, YouTube import, the Seed-VC narrator.
-- Shared code: `cns_api.py` starts on Windows (no SIGHUP) and opens files in binary mode there.
+**One version for macOS, Windows and Linux**
+- Clone'n'Speak now runs on Windows 10/11 and on Linux with the interface, voices and settings of the Mac app. One file to
+  download for each system: `.dmg`, `.exe`, `.AppImage`. The app installs its engine itself on the Setup page, into its own
+  folder, for an NVIDIA card or for the processor.
+- Everything the Mac app does is there: Speech with moods, style, effects, batch and Auto-improve, voice cloning, accent
+  removal, pronunciation training with a native narrator, Convert (RVC and Seed-VC), Realtime, RVC training, Voice Blender,
+  Audio Tools, music removal, stems and reverb removal, YouTube import, the local API, Bridge and plugins.
+- Voice folders move between the systems as they are, without cloning again.
+
+**New on Windows and Linux**
+- *VoxCPM2*, a second speech engine: a new voice from a description, a cloned voice that follows an instruction ("whispering,
+  slowly"), an exact copy that continues the sample, 48 kHz, playback while it is still speaking.
+- *Subtitles* for any take with the time of every word: SRT, VTT, JSON.
+- *Training a VoxCPM2 LoRA* from your own recordings; it fits a 12 GB card and can be continued.
+
+**Different from the Mac**
+- Plugins on Windows run with the user's own rights, without a sandbox; the app says so before the first run. On Linux they
+  run in bubblewrap when it is installed.
+- In Realtime the engine process holds the microphone and the output itself; for Zoom and Discord choose a virtual device such
+  as VB-CABLE.
+
+**The Mac app** has the functions of 2.1; it shares the version number, the changelog and the build with the others from now on.
+
+**Repository**
+- One workflow tests and builds the three apps and publishes them together; if one fails, nothing is published.
+- README rewritten for three systems; how the engine works and the measurements moved to `docs/engine.md`.
 
 ## 2.1.0
 

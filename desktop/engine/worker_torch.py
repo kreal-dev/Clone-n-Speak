@@ -428,6 +428,60 @@ for _name in list(W.COMMANDS):
     W.COMMANDS[_name] = _explain(W.COMMANDS[_name])
 
 
+_seed = None   # the Seed-VC process of the training that runs now
+
+
+def _seed_stop():
+    global _seed
+    if _seed:
+        _seed.kill()
+        _seed.wait()
+        _seed.stdin.close()
+        _seed.stdout.close()
+        _seed = None
+
+
+def convert_voice(spec, audio, target):
+    """The native narrator of pronunciation training: Seed-VC re-voices `audio` with the voice of the `target` recording.
+    One process for all phrases of a training: loading Seed-VC takes longer than converting a phrase."""
+    global _seed
+    import subprocess
+    import tempfile
+    import pro
+    seed = pro.patch_seedvc()
+    root = spec["dir"]   # the engines folder
+    with tempfile.TemporaryDirectory() as tmp:
+        source, ref = os.path.join(tmp, "source.wav"), os.path.join(tmp, "target.wav")
+        W.write_wav(source, audio)
+        W.write_wav(ref, W.load_mono(target)[: SR * 25])
+        if _seed is None or _seed.poll() is not None:
+            cmd = seed.wrap_command(root, [sys.executable, "inference.py", "--serve"], tempfile.gettempdir())
+            _seed = subprocess.Popen(cmd, cwd=os.path.join(root, "seedvc", "seed-vc"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                     encoding="utf-8", env=seed.child_env(root, tempfile.gettempdir()), **media.NO_WINDOW)
+        try:
+            _seed.stdin.write(json.dumps(seed.build_args(source, ref, tmp)[1:]) + "\n")
+            _seed.stdin.flush()
+            answer = _seed.stdout.readline().strip()
+        except OSError:   # it died: its log is on stderr
+            answer = ""
+        out = [f for f in os.listdir(tmp) if f.startswith("vc_")]
+        if answer != "done" or not out:
+            _seed_stop()
+            raise RuntimeError(T("Accent removal failed — see the log on the Setup page."))
+        return W.load_mono(os.path.join(tmp, out[0]))
+
+
+def _train_voice(req, _train=W.COMMANDS["train_voice"]):
+    try:
+        return _train(req)
+    finally:
+        _seed_stop()
+
+
+W.COMMANDS["train_voice"] = _train_voice
+W.convert_voice = convert_voice
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[1] == "--once":  # one request from the command line, for checks
         print(json.dumps(W.COMMANDS[sys.argv[2]](json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}), ensure_ascii=False))

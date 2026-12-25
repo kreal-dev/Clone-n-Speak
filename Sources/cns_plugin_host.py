@@ -72,7 +72,7 @@ def main(argv=None):
             raise ValueError("No work folder")
         inputs = cns_plugins.validate_inputs(action, req.get("inputs") or {})
         timeout = manifest.get("timeout_s", 600)
-        if isinstance(timeout, int) and not isinstance(timeout, bool) and timeout > 0:
+        if hasattr(signal, "SIGALRM") and isinstance(timeout, int) and not isinstance(timeout, bool) and timeout > 0:
             def on_alarm(signum, frame):
                 proto.fail("The plugin ran longer than %d seconds and was stopped" % timeout)
                 os._exit(1)

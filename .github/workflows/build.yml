@@ -1,0 +1,165 @@
+# Every push to main: the macOS, Windows and Linux apps are tested and built, and their files are published together as the
+# GitHub release v<version> (CFBundleShortVersionString in Sources/Info.plist: one version for every system). While the
+# version stays the same, each push replaces that release's files and moves its tag; a new version makes a new release, with
+# its section of CHANGELOG.md as the notes. Nothing is published unless all three apps were built and opened. Pull requests
+# are built and tested only.
+#
+# Optional signing & notarization of the Mac app: these repository secrets
+#   MACOS_CERT_P12        base64 of a "Developer ID Application" .p12
+#   MACOS_CERT_PASSWORD   its password
+#   MACOS_SIGN_IDENTITY   e.g. "Developer ID Application: Name (TEAMID)"
+#   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD   for notarytool
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    runs-on: macos-15   # Apple Silicon runner
+    env:   # secrets can't be tested in `if:` directly
+      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Tests
+        run: |
+          pip install num2words numpy scipy
+          pip install --no-deps ukrainian-word-stress marisa-trie
+          python -m unittest discover -s tests -v
+
+      - name: Import signing certificate
+        if: ${{ env.MACOS_CERT_P12 != '' && github.event_name != 'pull_request' }}
+        env:
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          echo "$MACOS_CERT_P12" | base64 --decode > cert.p12
+          security create-keychain -p ci build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p ci build.keychain
+          security import cert.p12 -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain
+          rm cert.p12
+
+      - name: Notary profile
+        if: ${{ env.APPLE_ID != '' && github.event_name != 'pull_request' }}
+        run: |
+          xcrun notarytool store-credentials notary --apple-id "${{ secrets.APPLE_ID }}" \
+            --team-id "${{ secrets.APPLE_TEAM_ID }}" --password "${{ secrets.APPLE_APP_PASSWORD }}"
+
+      - name: Build
+        env:
+          SIGN_IDENTITY: ${{ github.event_name != 'pull_request' && secrets.MACOS_SIGN_IDENTITY || '' }}
+          NOTARY_PROFILE: ${{ env.APPLE_ID != '' && github.event_name != 'pull_request' && 'notary' || '' }}
+        run: |
+          [ -z "$SIGN_IDENTITY" ] && unset SIGN_IDENTITY
+          [ -z "$NOTARY_PROFILE" ] && unset NOTARY_PROFILE
+          INSTALL_DIR="$RUNNER_TEMP/app" ./build.sh --dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CloneNSpeak-macOS
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Test, build and open every page of the built app
+        shell: pwsh
+        run: ./desktop/build.ps1 -Test
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CloneNSpeak-Windows
+          path: dist/*.exe
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-22.04   # the oldest one: the app then runs on every newer system
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libportaudio2 xvfb bubblewrap libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libxcb-randr0 libxcb-render-util0 libxcb-image0 libnss3 libxcomposite1 \
+            libxdamage1 libxrandr2 libxtst6 libasound2 libxkbfile1
+
+      - name: Test, build and open every page of the built app
+        run: bash desktop/build.sh --test
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CloneNSpeak-Linux
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+  # The engines from the app's own installer, processor build, on both systems: the packages exist, install and start.
+  engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install the engine the way the Setup page does, then run what needs no model
+        shell: bash
+        run: |
+          uv venv app-env --python 3.12
+          source app-env/bin/activate 2>/dev/null || source app-env/Scripts/activate
+          uv pip install -r desktop/requirements-app.txt
+          python desktop/tools/engine_check.py
+
+  release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [macos, windows, linux, engine]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(python3 -c "import plistlib; print(plistlib.load(open('Sources/Info.plist', 'rb'))['CFBundleShortVersionString'])")
+          TAG="v$VERSION"
+          python3 tools/release_notes.py "$VERSION" > notes.md
+          ls -la dist
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # The same version again: the tag moves to this commit and the files are replaced.
+            git tag -f "$TAG" "$GITHUB_SHA"
+            git push -f origin "refs/tags/$TAG"
+            gh release upload "$TAG" dist/* --clobber
+            for asset in $(gh release view "$TAG" --json assets -q '.assets[].name'); do
+              [ -e "dist/$asset" ] || gh release delete-asset "$TAG" "$asset" --yes
+            done
+            gh release edit "$TAG" --title "Clone'n'Speak $VERSION" --notes-file notes.md
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "Clone'n'Speak $VERSION" --notes-file notes.md --latest
+          fi

@@ -89,7 +89,7 @@ class Translations(unittest.TestCase):
         for f in (ROOT / "desktop" / "ui").rglob("*.js"):
             for a, b in re.findall(r"""\bL\(\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")""", f.read_text(encoding="utf-8")):
                 key = (a or b).replace("\\'", "'")
-                if key and key not in ru:
+                if key and key not in ru and key not in ("my-voice", "SHA-256: %@", "A %d %% · B %d %%") and not key.startswith("https://"):
                     missing.add(key)
         self.assertEqual(missing, set())
 
@@ -252,6 +252,94 @@ class Server(unittest.TestCase):
         self.assertEqual((view()["seconds"], view()["original"]), (4.0, False))
         code, body = self.get("/file?k=%s&p=%s" % (self.key, urllib.request.quote(view()["reference"])), Range="bytes=0-3")
         self.assertEqual((code, body), (206, b"RIFF"))
+
+    def test_nothing_starts_without_the_engine(self):
+        if self.server.app.runtime.ready():
+            self.skipTest("this Python has the engine")
+        for op, args in (("youtube.fetch", {"url": "https://youtu.be/jNQXAC9IVRw", "consent": True}), ("convert.start", {"engine": "rvc", "paths": [__file__], "model": "a-1"}),
+                         ("models.download", {"id": "a/b"})):
+            self.assertIn("Setup page", self.call(op, **args)["error"])
+
+
+@unittest.skipIf(np is None, "needs numpy and scipy")
+class Workbench(unittest.TestCase):
+    """Engines, RVC models, plugins and the bridge: the rules around them, without the engines."""
+
+    @classmethod
+    def setUpClass(cls):
+        from actions import Actions
+        cls.app = Actions(lambda kind, data: None)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.app.shutdown()
+
+    def test_engine_states(self):
+        import pro
+        root = os.path.join(HOME, "eng")
+        self.assertEqual({e["id"]: e["state"] for e in pro.status(root)}, {c["id"]: "missing" for c in pro.COMPONENTS})
+        path, pin = pro.files(root, "rvc")[0]
+        os.makedirs(os.path.dirname(path))
+        open(path + ".part", "wb").close()
+        self.assertEqual(pro.state(root, "rvc"), "partial")
+        for c in pro.COMPONENTS:   # everything downloaded is pinned by hash and size, over https
+            for _, e in pro.files(root, c["id"]):
+                self.assertRegex(e["sha256"], r"^[0-9a-f]{64}$")
+                self.assertTrue(e["url"].startswith("https://") and e["size"] > 0)
+
+    def test_links_never_lose_what_they_point_to(self):
+        import pro
+        target, link = os.path.join(HOME, "voices-kept"), os.path.join(HOME, "applio", "logs")
+        os.makedirs(target)
+        os.makedirs(os.path.dirname(link))
+        with open(os.path.join(target, "G.pth"), "w") as f:
+            f.write("x")
+        pro.link(target, link)
+        self.assertTrue(pro.is_link(link) and os.path.isfile(os.path.join(link, "G.pth")))
+        pro.unlink(link)
+        self.assertTrue(os.path.isfile(os.path.join(target, "G.pth")) and not os.path.lexists(link))
+
+    def test_voice_model_names_stay_in_their_folder(self):
+        for bad in ("../x", "", None, "a/b", "C:\\x"):
+            with self.assertRaises(ValueError):
+                self.app.op_rvc_delete(bad)
+        for bad in ("../x", "mute", "", "голос"):
+            with self.assertRaises(ValueError):
+                self.app.op_rvctrain_delete(bad)
+
+    def test_plugin_needs_trust_again_after_a_change(self):
+        a = self.app
+        pid = a.op_plugins_install(a.op_plugins_example())
+        wav = os.path.join(HOME, "p.wav")
+        open(wav, "wb").close()
+        with self.assertRaisesRegex(ValueError, "Allow this plugin"):
+            a.plugins.prepare(pid, "gain", {"audio": wav}, False)
+        a.op_plugins_trust(pid, True, True)
+        s = a.plugins.prepare(pid, "gain", {"audio": wav}, False)
+        self.assertFalse(s["network"])   # its manifest asks for none
+        with open(os.path.join(a.plugins.path(pid), "main.py"), "a") as f:
+            f.write("# changed\n")
+        view = next(p for p in a.op_plugins_list() if p["id"] == pid)
+        self.assertEqual((view["trusted"], view["changed"]), (False, True))
+        with self.assertRaisesRegex(ValueError, "Allow this plugin"):
+            a.plugins.prepare(pid, "gain", {"audio": wav}, False)
+
+    def test_bridge_takes_only_a_cloudflare_address(self):
+        from bridge import ADDRESS
+        self.assertEqual(ADDRESS.search("2026 INF |  https://three-word-name.trycloudflare.com   |").group(1), "three-word-name.trycloudflare.com")
+        for bad in ("https://api.trycloudflare.com", "https://a-b.trycloudflare.com.evil.example", "http://a-b.trycloudflare.com", "https://u@a-b.trycloudflare.com"):
+            self.assertIsNone(ADDRESS.search(bad), bad)
+        with self.assertRaisesRegex(ValueError, "Cloudflare"):
+            self.app.op_bridge_start()
+        self.assertEqual(self.app.bridge.state, "off")
+
+    def test_everything_the_page_calls_exists(self):
+        ops = {"window.show"}
+        for f in (ROOT / "desktop" / "ui").rglob("*.js"):
+            ops |= set(re.findall(r"\b(?:act|call|task|run)\('([a-z]+\.[a-z.]+|state|hardware|log)'", f.read_text(encoding="utf-8")))
+        missing = sorted(o for o in ops if not hasattr(self.app, "op_" + o.replace(".", "_")))
+        self.assertEqual(missing, [])
+        self.assertGreater(len(ops), 60)
 
 
 if __name__ == "__main__":

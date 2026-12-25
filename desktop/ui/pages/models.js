@@ -1,4 +1,6 @@
 // Models, Setup.
+import { installLine, installing } from '../gate.js';
+import { enginesCard, voiceModelsCard } from './rvcmodels.js';
 import { L, S, act, active, badge, bar, btn, call, card, confirm, div, field, fill, gb, h, head, icon, model, nav, on, p, pick, progressLine, seg, set, toast } from '../core.js';
 
 const download = id => S.jobs.find(j => j.kind === 'download' && j.title === id && active(j));
@@ -47,7 +49,7 @@ export function page() {
   }
   refresh();
   on('models job', root, refresh);
-  fill(root, head(L('Models'), L('Models are stored in the Hugging Face cache — %@ — so anything another app downloaded is visible here too. Downloads can be stopped and resumed later.', S.models.cache), btn('', 'folder', () => act('reveal', { path: S.models.cache }), '', L('Open cache in Finder'))), body);
+  fill(root, head(L('Models'), L('Models are stored in the Hugging Face cache — %@ — so anything another app downloaded is visible here too. Downloads can be stopped and resumed later.', S.models.cache), btn('', 'folder', () => act('reveal', { path: S.models.cache }), '', L('Open cache in Finder'))), body, voiceModelsCard(), enginesCard());
   return root;
 }
 
@@ -58,18 +60,21 @@ export function setup() {
   const wants = [['omnivoice', L('Speech synthesis model'), 'k2-fsa/OmniVoice', true], ['asr', L('Speech recognition'), 'mobiuslabsgmbh/faster-whisper-large-v3-turbo', true], ['voxcpm2', L('Second engine: VoxCPM2'), 'openbmb/VoxCPM2', false]];
   let sig = '';
   const refresh = () => {
-    const now = JSON.stringify([S.models.chosen, S.jobs.filter(j => j.kind === 'download').map(j => [j.title, j.state])]);
+    const now = JSON.stringify([S.runtime, S.models.chosen, S.jobs.filter(j => ['download', 'install'].includes(j.kind)).map(j => [j.title, j.state])]);
+    const rt = S.runtime, busy = installing('runtime'), ok = rt.state === 'ready';
     if (now === sig) return;
     sig = now;
-    fill(body, step(1, L('Speech engine (Python + PyTorch)'), hw, L('Ready'), 'ok'), ...wants.map(([k, title, repo, need], i) => {
+    fill(body, step(1, L('Speech engine (Python + PyTorch)'), hw, ok ? L('Ready') : busy ? L('In progress') : rt.state === 'old' ? L('Update needed') : L('Needed'), ok ? 'ok' : busy ? 'accent' : 'warn',
+      busy ? installLine('runtime') : !ok && [p('muted small', L('Python, PyTorch and the speech libraries are installed into the app’s own folder; nothing else on the computer changes. About %@ GB of disk space, 5–15 minutes.', rt.disk_gb)),
+        div('row', btn(rt.state === 'old' ? L('Update the engine') : L('Install the engine'), 'download', () => act('runtime.install', {}), 'cta'), rt.gpu && btn(L('Processor only'), 'cpu', () => act('runtime.install', { cpu: true }), '', L('Smaller and works without a graphics card, but much slower.')))]), ...wants.map(([k, title, repo, need], i) => {
       const m = model(k), info = S.models.items.find(x => x.id === repo), going = download(repo);
       return step(i + 2, title, m ? m.title : L(info.details), m ? L('Ready') : going ? L('In progress') : need ? L('Needed') : L('Optional'), m ? 'ok' : going ? 'accent' : need ? 'warn' : '',
-        going ? downloading(repo) : !m && div('row', btn(L('Download %@ (%@)', info.title, info.gb + ' ' + L('GB')), 'download', () => act('models.download', { id: repo }), need ? 'cta' : ''), btn(L('Other models…'), 'package', () => nav('models'))));
+        going ? downloading(repo) : !m && div('row', Object.assign(btn(L('Download %@ (%@)', info.title, info.gb + ' ' + L('GB')), 'download', () => act('models.download', { id: repo }), need ? 'cta' : ''), { disabled: !ok, title: ok ? '' : L('Install the engine first') }), btn(L('Other models…'), 'package', () => nav('models'))));
     }), !S.ffmpeg && step('!', 'ffmpeg', L('Not found: only WAV files can be saved, and M4A and videos cannot be opened.'), L('Optional'), 'warn'),
-    model('omnivoice') || model('voxcpm2') ? div('row', h('span.right'), btn(L('Get started  →'), null, () => nav(S.voices.length ? 'synth' : 'voices'), 'cta big')) : null);
+    ok && (model('omnivoice') || model('voxcpm2')) ? div('row', h('span.right'), btn(L('Get started  →'), null, () => nav(S.voices.length ? 'synth' : 'voices'), 'cta big')) : null);
   };
   refresh();
-  on('models job', root, refresh);
+  on('models job runtime', root, refresh);
   act('hardware').then(x => { if (x) hw.textContent = [x.gpu ? `${x.gpu} · ${x.vram_total} ${L('GB')}` : L('No NVIDIA graphics card: everything runs on the processor, slowly'), x.ram_total && L('memory %@ GB', x.ram_total)].filter(Boolean).join(' · '); });
   const load = async () => { log.textContent = (await act('log'))?.join('\n') || L('Nothing yet.'); log.scrollTop = log.scrollHeight; };
   load();

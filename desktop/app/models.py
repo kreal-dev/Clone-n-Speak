@@ -3,11 +3,11 @@ import json
 import os
 import re
 import subprocess
-import sys
 
+import runtime
 from store import ROOT, folder, read_json, support, write_json
 
-NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
+NO_WINDOW = runtime.NO_WINDOW
 
 # id, engine/kind, title, details (English keys for L()), size in GB, recommended, names of a plain local copy
 CATALOG = [
@@ -184,9 +184,9 @@ class Models:
         env.pop("HF_HUB_OFFLINE", None)
         if self.settings["hfEndpoint"].startswith("https://"):
             env["HF_ENDPOINT"] = self.settings["hfEndpoint"]
-        p = subprocess.Popen([sys.executable, os.path.join(ROOT, "desktop", "app", "fetch.py"), repo], stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env, **NO_WINDOW)
-        job.on_stop(p.kill)
+        p = runtime.popen([runtime.python(), os.path.join(ROOT, "desktop", "app", "fetch.py"), repo], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env)
+        job.on_stop(lambda: runtime.kill(p))
         import threading
         errors = []
         threading.Thread(target=lambda: errors.extend(p.stderr.read()[-3000:].splitlines()), daemon=True).start()

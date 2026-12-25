@@ -3,8 +3,8 @@
 #
 #   ./build.sh          build, install into /Applications and open the app
 #   ./build.sh --test   run the Python tests first
-#   ./build.sh --zip    also write dist/CloneNSpeak-v<version>.zip for a release
-#   ./build.sh --dmg    also write dist/CloneNSpeak-v<version>.dmg (app, Applications link and an
+#   ./build.sh --zip    also write dist/CloneNSpeak-macOS-v<version>.zip for a release
+#   ./build.sh --dmg    also write dist/CloneNSpeak-macOS-v<version>.dmg (app, Applications link and an
 #                       "Allow Clone'n'Speak to open" script that clears the quarantine flag)
 #
 # INSTALL_DIR=~/Applications ./build.sh installs somewhere else.
@@ -85,7 +85,7 @@ codesign --verify --strict "$APP"
 
 if [ "$ZIP" = 1 ]; then
   mkdir -p "$ROOT/dist"
-  ZIPFILE="$ROOT/dist/CloneNSpeak-v$VERSION.zip"
+  ZIPFILE="$ROOT/dist/CloneNSpeak-macOS-v$VERSION.zip"
   rm -f "$ZIPFILE"
   ditto -c -k --norsrc --keepParent "$APP" "$ZIPFILE"
   if [ "$SIGN" != "-" ] && [ -n "${NOTARY_PROFILE:-}" ]; then
@@ -120,7 +120,7 @@ echo "Done: Clone'n'Speak is allowed to open."
 open "$APP"
 SCRIPT
   chmod +x "$ALLOW"
-  DMGFILE="$ROOT/dist/CloneNSpeak-v$VERSION.dmg"
+  DMGFILE="$ROOT/dist/CloneNSpeak-macOS-v$VERSION.dmg"
   rm -f "$DMGFILE"
   hdiutil create -volname "$NAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMGFILE" >/dev/null
   if [ "$SIGN" != "-" ] && [ -n "${NOTARY_PROFILE:-}" ]; then

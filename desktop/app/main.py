@@ -12,6 +12,7 @@ import http.server
 import json
 import mimetypes
 import os
+import socket
 import queue
 import re
 import secrets
@@ -222,6 +223,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Server(http.server.ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"   # on Windows it would let another program take the same port
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
     daemon_threads = True
 
     def __init__(self, port=0):
@@ -236,11 +244,59 @@ class Server(http.server.ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def open_window(server):
+def has_webview2():
+    """Windows 11 has it; an old Windows 10 may not, and then the page opens in the browser."""
+    import winreg
+    key = r"Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    for root, path in ((winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\"), (winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\"), (winreg.HKEY_CURRENT_USER, "Software\\")):
+        try:
+            with winreg.OpenKey(root, path + key) as k:
+                if winreg.QueryValueEx(k, "pv")[0] not in ("", "0.0.0.0"):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+INSTANCE = lambda: os.path.join(support(), "instance.json")  # noqa: E731
+
+
+def show_running():
+    """The app is open already: brings its window forward. False when nobody answers."""
+    import http.client
+    try:
+        with open(INSTANCE(), encoding="utf-8") as f:
+            d = json.load(f)
+        c = http.client.HTTPConnection("127.0.0.1", int(d["port"]), timeout=3)
+        c.request("POST", "/api/call?k=" + d["key"], json.dumps({"op": "window.show"}), {"X-CNS": "1", "Content-Type": "application/json"})
+        return json.loads(c.getresponse().read()).get("ok") is True
+    except (OSError, ValueError, KeyError, http.client.HTTPException):
+        return False
+
+
+SELFTEST = """
+(async () => {
+  const wait = ms => new Promise(r => setTimeout(r, ms)), errors = [];
+  addEventListener('error', e => errors.push(String(e.message)));
+  addEventListener('unhandledrejection', e => errors.push(String(e.reason)));
+  for (let i = 0; i < 100 && !document.querySelector('.pages button'); i++) await wait(100);
+  const pages = [];
+  for (const b of document.querySelectorAll('.pages button')) { b.click(); await wait(400); pages.push([location.hash.slice(1), (document.querySelector('#main h1') || document.getElementById('main')).textContent.slice(0, 40)]); }
+  await fetch('/api/call', { method: 'POST', headers: { 'X-CNS': '1' }, body: JSON.stringify({ op: 'selftest.report', pages, errors, agent: navigator.userAgent }) });
+})()"""
+
+
+def open_window(server, selftest=False):
     """The app window; False when this system has no web view for it."""
+    if not WINDOWS:
+        os.environ.setdefault("QT_API", "pyside6")
+        os.environ.setdefault("PYWEBVIEW_GUI", "qt")
     try:
         import webview
     except ImportError:
+        return False
+    if WINDOWS and not has_webview2():
+        print("No WebView2 on this Windows: opening the browser instead.", file=sys.stderr)
         return False
     s = server.app.settings
     size = s["window"] if isinstance(s["window"], dict) else {}
@@ -260,6 +316,12 @@ def open_window(server):
             pass
         return True
     w.events.closing += closing
+    if selftest:
+        w.events.loaded += lambda: w.run_js(SELFTEST) and None
+        server.app.on_report = w.destroy
+        t = threading.Timer(90, w.destroy)
+        t.daemon = True
+        t.start()
     try:
         webview.start(icon=os.path.join(UI, "icon.ico" if WINDOWS else "icon.png"), private_mode=False, storage_path=os.path.join(support(), "webview"))
         return True
@@ -274,6 +336,7 @@ def main():
     a.add_argument("--browser", action="store_true", help="open in the default browser instead of the app window")
     a.add_argument("--server", action="store_true", help="start only the server and print its address")
     a.add_argument("--port", type=int, default=0)
+    a.add_argument("--selftest", metavar="FILE", help="open the window, visit every page, write what happened to FILE and quit (for the build)")
     args = a.parse_args()
     os.makedirs(support(), exist_ok=True)
     if sys.stdout is None or sys.stderr is None:  # started by pythonw: no console to write to
@@ -281,8 +344,22 @@ def main():
     if WINDOWS:
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Kreal.CloneNSpeak")
+    if not args.server and not args.selftest and show_running():
+        return
     server = Server(args.port)
+    if not args.selftest:
+        with open(INSTANCE(), "w", encoding="utf-8") as f:
+            json.dump({"port": server.server_port, "key": server.key}, f)
+        if not WINDOWS:
+            os.chmod(INSTANCE(), 0o600)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    if args.selftest:
+        opened = open_window(server, True)
+        report = dict(server.app.report or {}, window=opened)
+        with open(args.selftest, "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=1)
+        server.app.shutdown()
+        os._exit(0 if opened and len(report.get("pages") or []) >= 14 and all(t for _, t in report["pages"]) and not report["errors"] else 1)
     try:
         if args.server or args.browser or not open_window(server):
             print(server.url, flush=True)
@@ -294,6 +371,10 @@ def main():
         pass
     finally:
         server.app.shutdown()
+        try:
+            os.remove(INSTANCE())
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

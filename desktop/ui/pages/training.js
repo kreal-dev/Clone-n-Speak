@@ -1,10 +1,21 @@
 // Training: a VoxCPM2 LoRA from the user's recordings, in the layout of the Mac app's RVC training.
 import { AUDIO, L, S, act, active, avatar, badge, btn, card, check, clock, confirm, div, drop, field, fill, h, head, langOptions, model, nav, on, p, pick, progressLine, seg, select, set, slider, task, toast } from '../core.js';
+import { rvcTraining } from './trainrvc.js';
 
-let files = [], report = null, name = '', cfg = { language: 'auto', steps: 600, rank: 32, lr: 1e-4 }, curve = [];
+let files = [], report = null, name = '', cfg = { language: 'auto', steps: 600, rank: 32, lr: 1e-4 }, curve = [], kind = 'vox';
 
 export function page() {
-  const root = div('page'), data = div('col'), review = div('col'), prog = div('col'), voices = div('list');
+  const root = div('page'), body = div('col');
+  body.style.gap = '16px';
+  const show = () => fill(body, kind === 'rvc' ? rvcTraining() : voxTraining());
+  if (S.jobs.some(j => j.kind === 'train' && active(j) && j.title.includes(' · RVC'))) kind = 'rvc';
+  fill(root, head(L('Training'), L('Teach the app a voice from your own recordings.')), div('row', seg([['vox', L('For speech: VoxCPM2'), 'audio-lines'], ['rvc', L('For Convert and Realtime: RVC'), 'refresh-cw']], kind, v => { kind = v; show(); })), body);
+  show();
+  return root;
+}
+
+function voxTraining() {
+  const root = div('col'), data = div('col'), review = div('col'), prog = div('col'), voices = div('list');
   const job = () => S.jobs.find(j => j.kind === 'train' && active(j) && j.extra && !j.title.includes(' · '));
   const line = progressLine(job), chart = h('canvas.wave', { style: 'height: 130px' }), facts = p('muted small');
   const refreshData = () => fill(data, drop(L('Drop recordings here, or click to choose files'), L('The more clean speech of one person, the better the voice. Files are copied, the originals stay where they are.'), f => { files.push(...f.filter(x => !files.includes(x))); report = null; refreshAll(); }, { multiple: true }),
@@ -62,7 +73,8 @@ export function page() {
   };
   const refreshAll = () => { refreshData(); refreshReview(); refreshProgress(); refreshVoices(); };
   data.style.gap = review.style.gap = '14px';
-  fill(root, head(L('Training'), L('Teach VoxCPM2 a voice from your own recordings: a LoRA that keeps its timbre and manner in any text.')),
+  root.style.gap = '16px';
+  fill(root, p('muted', L('Teach VoxCPM2 a voice from your own recordings: a LoRA that keeps its timbre and manner in any text.')),
     !model('voxcpm2') && card('info', L('Training needs its engine · %@ download', '5 GB'), btn(L('Open Models'), 'package', () => nav('models'), 'cta')),
     card('audio-lines', L('Dataset'), null, data),
     card('list-checks', L('Dataset check'), btn(L('Check dataset'), 'list-checks', async () => { if (!files.length) return toast(L('Add recordings first.'), true); fill(review, p('muted', L('Checking the recordings…'))); report = await act('train.check', { paths: files }); if (report) { cfg.steps = report.suggested; steps.set(cfg.steps); toast(L('Suggested for %@ of audio: %ld steps.', clock(report.speech), report.suggested)); } refreshReview(); }), review),

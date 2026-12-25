@@ -8,10 +8,14 @@ import hashlib
 import uuid
 import json
 import os
-import pwd
 import re
 import shutil
 import tempfile
+
+try:
+    import pwd
+except ImportError:      # Windows: only the sandbox profile of macOS needs it
+    pwd = None
 
 ID_RE = r"^[a-z0-9][a-z0-9_-]{1,39}$"
 ACTION_RE = r"^[a-z0-9][a-z0-9_-]{0,39}$"

@@ -1,6 +1,8 @@
 // Voices: the list on the left, one voice on the right — its sample, its text, its moods.
 import { L, MOOD, S, act, active, avatar, badge, bar, btn, call, card, check, clock, confirm, dialog, div, done, drop, field, fileURL, fill, h, head, icon, langName, langOptions, menu, model, nav, on, p, pick, play,
   playBtn, progressLine, select, set, task, toast, wave } from '../core.js';
+import { ready } from '../gate.js';
+import { importYouTube } from './youtube.js';
 
 let current = null, trimming = false;
 
@@ -51,7 +53,7 @@ export function page() {
     status.textContent = v.reference ? (v.ready ? L('Sample saved') : L('New sample (not applied yet)')) + ' · ' + clock(v.seconds) : L('No sample yet.');
     const c = card('audio-lines', L('Voice sample'), v.ready && badge(L('OK'), 'ok'),
       drop(L('Drop a recording here'), L('WAV, MP3, M4A, FLAC · 3–10 s · or click to choose'), ([f]) => put(f)),
-      div('row', src && playBtn(src), status, limit, rec), checkBox, waveBox, advice, busy);
+      div('row', src && playBtn(src), status, limit, rec, btn('', 'download', async () => { const r = await importYouTube(); if (r) put(r.path); }, '', L('From YouTube…'))), checkBox, waveBox, advice, busy);
     if (!v.reference) return c;
     let regions = [];
     const drawWave = () => {
@@ -173,15 +175,25 @@ export function page() {
   // ---------------------------------------------------------------- pronunciation
   function trainCard(v) {
     if (!model('omnivoice') || !model('asr')) return null;
-    let lang = v.language || 'en';
+    let lang = v.language || 'en', from = '';
+    const source = div('col'), note = p('muted small');
+    const sources = () => {
+      const seed = ready('seedvc'), list = [['', L('Its own takes')], ...(seed ? [['model', L('A native narrator: the model’s own voice')], ...S.voices.filter(x => x.id !== v.id && x.ready && x.language === lang).map(x => [x.id, L('A native narrator: %@', x.name)])] : [])];
+      if (!list.some(x => x[0] === from)) from = '';
+      const say = () => { note.textContent = from ? L('A native speaker reads the learning phrases and Seed-VC gives the reading this voice: the accent goes, the voice sounds a little less like the sample.') : L('The voice learns from its own takes: that helps in another language than its sample, but an accent in the sample’s own language stays.') + (seed ? '' : ' ' + L('A native narrator removes it and needs Seed-VC.')); };
+      say();
+      fill(source, field(L('Learns from'), select(list, from, x => { from = x; say(); })), note, !seed && div('row', btn(L('Open Models'), 'package', () => nav('models'), 'sm')));
+    };
     const info = div('col'), busy = progressLine(() => S.jobs.find(j => j.kind === 'train' && active(j) && j.title.startsWith(v.name)));
     const show = () => {
       const t = v.training[lang];
       fill(info, t?.original ? div('row', badge(L('Pronunciation · %@', langName(lang)), 'accent'), h('span.small', null, L('%.0f%% · likeness %.0f%%%@', (t.trained || t.original).pronunciation * 100, (t.trained || t.original).likeness * 100, t.trained ? L(' · trained') : ''))) : p('muted small', L('not trained yet')));
     };
     show();
-    const pickLang = select(langOptions('').slice(1), lang, x => { lang = x; show(); }, { style: 'width: 210px', 'aria-label': L('Language') });
-    return card('graduation-cap', L('Clean pronunciation'), null, p('muted', L('Teach the voice clean pronunciation in this language, round by round, with the numbers of every round')), div('row', pickLang, btn(L('Train…'), 'graduation-cap', async () => { const r = await task('voices.train', { id: v.id, language: lang }); if (r) toast(L('Done! The voice is selected on the Speech page.')); }), info), busy);
+    sources();
+    on('engines', source, sources);
+    const pickLang = select(langOptions('').slice(1), lang, x => { lang = x; show(); sources(); }, { style: 'width: 210px', 'aria-label': L('Language') });
+    return card('graduation-cap', L('Clean pronunciation'), null, p('muted', L('Teach the voice clean pronunciation in this language, round by round, with the numbers of every round')), div('row', pickLang, btn(L('Train…'), 'graduation-cap', async () => { const r = await task('voices.train', { id: v.id, language: lang, narrator: from || null }); if (r) toast(L('Done! The voice is selected on the Speech page.')); }), info), source, busy);
   }
 
   fill(root, div('split', h('section.card', null, h('header', null, h('h2', null, L('My voices')), btn('', 'import', importVoices, 'sm', L('Bring voices from another computer…'))), btn(L('New voice'), 'plus', () => add()), list), detail));

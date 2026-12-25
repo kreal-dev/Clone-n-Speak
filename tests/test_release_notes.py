@@ -31,7 +31,8 @@ class ReleaseNotes(unittest.TestCase):
         text = release_notes.notes("1.2.0", CHANGELOG)
         self.assertTrue(text.startswith("- New thing\n- Another one\n\n### Install"))
         self.assertNotIn("Old thing", text)
-        self.assertIn("CloneNSpeak-1.2.0.dmg", text)
+        for name in ("CloneNSpeak-macOS-v1.2.0.dmg", "CloneNSpeak-Windows-v1.2.0.exe", "CloneNSpeak-Linux-v1.2.0-x86_64.AppImage"):
+            self.assertIn(name, text)
         self.assertIn("- Old thing", release_notes.notes("1.1.0", CHANGELOG))
 
     def test_wrapped_lines_are_joined(self):

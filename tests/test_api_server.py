@@ -674,7 +674,7 @@ class HardeningTests(Base):
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: (p.kill(), p.wait(), p.stdin.close() if not p.stdin.closed else None, p.stdout.close()))
         p.stdin.write(b'{"op":"config","port":0,"key_sha256":"' + KEY_SHA.encode() + b'","uploads_dir":"' +
-                      self.uploads.encode() + b'","outputs_dir":"' + self.outputs.encode() +
+                      self.uploads.replace("\\", "/").encode() + b'","outputs_dir":"' + self.outputs.replace("\\", "/").encode() +
                       b'","limits":{"rate_per_s":1e999,"burst":1e30,"connections":NaN}}\n')
         p.stdin.write(b'{"op":"job","job":{"id":"abc","origin":{"x":[]}}}\n{"op":"bridge","host":5}\n'
                       b'{"op":"catalog","voices":7}\n{"op":"revoke","deviceId":{}}\n')

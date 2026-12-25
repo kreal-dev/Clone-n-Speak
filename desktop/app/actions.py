@@ -2,6 +2,7 @@
 POST /api/call {"op": "<group>.<what>", ...}; what takes long becomes a task (jobs.py) and answers with its id."""
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ import uuid
 
 import jobs as J
 import models as M
+import runtime
 from store import (DEFAULTS, ENGINE, MOODS, ROOT, SOURCES, WINDOWS, History, Settings, Voices, folder, outputs, read_json, size_of, support,
                    trash, wav_seconds, write_json)
 
@@ -34,8 +36,11 @@ import cns_presets  # noqa: E402
 import cns_separate  # noqa: E402
 
 media.patch_dfn(cns_dfn)
-VERSION = "2.2.0"
+with open(os.path.join(SOURCES, "Info.plist"), "rb") as _f:
+    VERSION = plistlib.load(_f)["CFBundleShortVersionString"]  # one version for every system
 AUDIO = (".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".opus", ".wma", ".aif", ".aiff", ".mp4", ".mov", ".mkv", ".webm", ".avi")
+from studio import Realtime, Studio  # noqa: E402  (needs Sources and desktop/engine on the path)
+
 _here = threading.local()  # the task whose thread is running: the cns_* modules report progress to it
 
 
@@ -68,7 +73,7 @@ def local(fn):
     return run
 
 
-class Actions:
+class Actions(Studio):
     def __init__(self, emit):
         self.emit = emit
         self.settings = Settings()
@@ -77,12 +82,16 @@ class Actions:
         self.engine = J.Engine(self.settings, self.settings.ui_language, lambda: self.emit("engine", self.engine_state()), self.log)
         self.jobs = J.Jobs(emit)
         self.recorder = None
-        self.window = None
+        self.window = self.report = self.on_report = None
+        self.runtime, self.realtime = runtime.Runtime(self), Realtime(self)
         self.tmp = folder("tmp")
         for f in os.listdir(self.tmp):  # files of the last run: uploads, tool results nobody saved
             p = os.path.join(self.tmp, f)
             shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
+        from bridge import Bridge
         from localapi import LocalApi
+        from plugins import Plugins
+        self.plugins, self.bridge = Plugins(self), Bridge(self)
         self.api = LocalApi(self)
         threading.Thread(target=self._warm, daemon=True).start()
 
@@ -116,7 +125,9 @@ class Actions:
                 "themes": read_json(os.path.join(ROOT, "Resources", "themes.json"), {})["palettes"],
                 "moods": {k: dict(zip(("Intonation", "Energy", "Pitch", "Tone", "Pauses"), v)) for k, v in MOODS.items()},
                 "ffmpeg": bool(media.ffmpeg()), "windows": WINDOWS, "system": platform.system(), "native": self.window is not None,
-                "api": self.api.view(), "outputs": outputs(self.settings), "support": support(), "voxLanguages": self._vox_languages()}
+                "api": self.api.view(), "outputs": outputs(self.settings), "support": support(), "voxLanguages": self._vox_languages(),
+                "engines": self.op_engines_list(), "rvc": self.op_rvc_list(), "realtime": self.realtime.view(), "plugins": self.plugins.view(),
+                "pluginSandbox": self.plugins.sandbox(), "bridge": self.bridge.view(), "runtime": self.runtime.view()}
 
     @staticmethod
     def _vox_languages():
@@ -161,6 +172,16 @@ class Actions:
     def op_settings_mood(self, mood):
         self.settings.apply_mood(mood)
         self.emit("settings", self.settings.data)
+
+    def op_window_show(self):
+        if self.window is not None:
+            self.window.restore()
+            self.window.show()
+
+    def op_selftest_report(self, **report):
+        if self.on_report:
+            self.report = report
+            self.on_report()
 
     def op_log(self):
         return self.logs[-600:]
@@ -210,7 +231,7 @@ class Actions:
         if WINDOWS:
             subprocess.Popen(["explorer", path] if os.path.isdir(path) else 'explorer /select,"%s"' % path)
         else:
-            subprocess.Popen(["xdg-open", path if os.path.isdir(path) else os.path.dirname(path)])
+            subprocess.Popen(["xdg-open", path if os.path.isdir(path) else os.path.dirname(path)], env=runtime.clean_env())
 
     def op_open_url(self, url):
         if not re.match(r"^https://(huggingface\.co|github\.com)/", url):
@@ -287,6 +308,8 @@ class Actions:
         return cns_check.cmd_compare_samples({"audios": [self.voices.path(id, "reference.wav")] + list(paths)})
 
     def _free_engine(self):
+        if not self.runtime.ready():
+            raise ValueError("Install the engine on the Setup page first.")
         if self.engine.busy or any(j.lane == "engine" for j in self.jobs.active()):
             raise ValueError("The engine is busy — try again in a moment.")
 
@@ -353,6 +376,8 @@ class Actions:
             raise ValueError({"asr": "Speech recognition model (Whisper) is not installed. Download it on the Models page.",
                               "voxcpm2": "VoxCPM2 is not installed. Download it on the Models page."}.get(
                 kind, "The OmniVoice model isn’t downloaded."))
+        if not self.runtime.ready():
+            raise ValueError("Install the engine on the Setup page first.")
         return p
 
     def spec(self, engine):
@@ -411,11 +436,17 @@ class Actions:
         self.op_voices_clone(vid, text if len(wav) / core.SR <= 20 else "", language, preview=False)
         return vid
 
-    def op_voices_train(self, id, language, rounds=4, text=""):
+    def op_voices_train(self, id, language, rounds=4, text="", narrator=None):
+        """narrator: None = the voice's own takes, "model" = the model's own voice, else a voice id; the last two go through Seed-VC."""
         v = self.voices.view(id)
         spec = self.voices.spec(id)
         req = {"cmd": "train_voice", "voice": dict(spec, adapt_name=language), "language": language, "rounds": int(rounds), "text": text,
                "out": self.voices.path(id, "adapted-%s.npz" % language), "model": self.spec("omnivoice"), "asr_path": self.need("asr")}
+        if narrator:
+            self.engine_ready("seedvc")
+            req["native"] = {"dir": self.engines_root()}
+            if narrator != "model":
+                req["narrator"] = self.voices.spec(narrator)
 
         def run(job):
             info = self.ask(job, dict(req))
@@ -476,7 +507,7 @@ class Actions:
     # ------------------------------------------------------------ recording
     def op_rec_devices(self):
         try:
-            import sounddevice as sd
+            sd = media.sound()
             api = sd.default.hostapi if sd.default.hostapi >= 0 else 0
             return [{"id": d["name"], "name": d["name"]} for d in sd.query_devices() if d["max_input_channels"] > 0 and d["hostapi"] == api]
         except Exception as e:
@@ -594,12 +625,15 @@ class Actions:
         return self.jobs.submit("tools", "Subtitles · " + (m.get("text") or os.path.basename(path)), run).id
 
     # Edge TTS (online, asks first)
-    def script(self, job, args, request):
-        """Runs an engine script that speaks the cns_proto line protocol; returns its result event."""
-        p = subprocess.Popen([sys.executable] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             encoding="utf-8", errors="replace", env=J.engine_env(self.settings, self.settings.ui_language()), **J.NO_WINDOW)
-        if job:
-            job.on_stop(p.kill)
+    def script(self, job, args, request, env=None, on_event=None, soft=False):
+        """Runs an engine script that speaks the cns_proto line protocol; returns its result event. soft: Stop is the caller's
+        business, and a script that ended without a result gives None."""
+        if not self.runtime.ready():
+            raise ValueError("Install the engine on the Setup page first.")
+        p = runtime.popen([runtime.python()] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             encoding="utf-8", errors="replace", env=env or J.engine_env(self.settings, self.settings.ui_language()))
+        if job and not soft:
+            job.on_stop(lambda: runtime.kill(p))
         tail = []
 
         def drain():
@@ -618,6 +652,8 @@ class Actions:
             except ValueError:
                 continue
             k = e.get("event")
+            if on_event:
+                on_event(e)
             if k == "result":
                 result = e.get("data") or {}
             elif k == "error":
@@ -626,14 +662,19 @@ class Actions:
                 job.say(e.get("msg"))
             elif job and k == "progress":
                 job.progress(e.get("value") or 0)
+            elif job and k == "log":
+                job.log(e.get("line"))
             elif job and k == "train":
                 job.note(train={a: b for a, b in e.items() if a != "event"})
         p.wait()
         t.join(2)
         if job:
-            job.check()
+            if not soft:
+                job.check()
             for line in tail:
                 job.log(line)
+        if soft and not error and result is None:
+            return None
         if error or result is None:
             raise J.EngineError(error or (tail or ["The task finished without a result."])[-1])
         return result
@@ -761,6 +802,8 @@ class Actions:
     def op_models_download(self, id):
         if self.settings["offline"]:
             raise ValueError("Offline mode is on.")
+        if not self.runtime.ready():
+            raise ValueError("Install the engine on the Setup page first.")
         if any(j.kind == "download" and j.request == id for j in self.jobs.active()):
             return None
 
@@ -836,7 +879,8 @@ class Actions:
                 dst = media.export(path, out("converted", media.FORMATS[fmt][0]), fmt, p.get("quality"))
                 return {"path": dst, "seconds": wav_seconds(path)}
             if kind == "separate":
-                return cns_separate.sep_vocals({"audio": path, "out": out("voice" if p["stem"] == "vocals" else "music"), "stem": p["stem"], "dir": self.sep_dir()})
+                return self.script(job, [os.path.join(ENGINE, "tool.py"), "separate"],
+                                   {"audio": path, "out": out("voice" if p["stem"] == "vocals" else "music"), "stem": p["stem"], "dir": self.sep_dir()})
             raise ValueError("Unknown tool")
         return self.jobs.submit("separate" if kind == "separate" else "tools", "%s · %s" % (name, kind), local(run), lane="tools").id
 
@@ -966,13 +1010,14 @@ class Actions:
         s = support()
         rows = [("voices", "Voices", os.path.join(s, "voices")), ("outputs", "Recordings", outputs(self.settings)),
                 ("training", "Training", os.path.join(s, "training")), ("presets", "Presets", os.path.join(s, "presets")),
-                ("jobs", "Jobs", os.path.join(s, "jobs")), ("models", "Tools", os.path.join(s, "models")),
+                ("rvc", "Voice models (RVC)", os.path.join(s, "rvc")), ("engines", "Pro engines", os.path.join(s, "engines")),
+                ("plugins", "Plugins", os.path.join(s, "plugins")), ("runtime", "Speech engine (Python + PyTorch)", os.path.join(s, "runtime")), ("jobs", "Jobs", os.path.join(s, "jobs")), ("models", "Tools", os.path.join(s, "models")),
                 ("cache", "Models", M.hub_cache(self.settings))]
         return [{"id": i, "title": t, "path": p, "size": size_of(p) if i != "cache" else None} for i, t, p in rows if os.path.isdir(p)]
 
     def op_privacy_delete(self, id):
         row = next((r for r in self.op_privacy_folders() if r["id"] == id), None)
-        if row is None or id in ("cache", "outputs"):
+        if row is None or id in ("cache", "outputs", "runtime", "engines"):  # engines are removed on the Models page: some of their folders are links
             raise ValueError("Unknown folder")
         if self.jobs.active():
             raise ValueError("A task or the engine may be using this folder. Wait until it is finished.")
@@ -985,6 +1030,8 @@ class Actions:
         self._voices_changed()
         self.emit("presets", self.op_presets_list())
         self.emit("models", self.op_models_list())
+        self.emit("plugins", self.plugins.view())
+        self._rvc_changed()
 
     # ------------------------------------------------------------ local API
     def op_api_view(self):
@@ -995,6 +1042,8 @@ class Actions:
         return self.api.view()
 
     def shutdown(self):
+        self.bridge.stop()
+        runtime.kill(self.realtime.proc)
         self.api.stop()
         if self.recorder:
             self.recorder.stop()
