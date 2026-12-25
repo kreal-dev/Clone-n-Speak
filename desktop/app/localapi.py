@@ -1,0 +1,178 @@
+"""The local API (Sources/cns_api.py) next to the app: started when it is switched on, its requests become tasks here."""
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+import jobs as J
+from store import MOODS, SOURCES, folder, read_json, support, wav_seconds, write_json
+
+
+class LocalApi:
+    def __init__(self, app):
+        self.app, self.proc, self.state, self.error = app, None, "off", None
+        self.lock = threading.Lock()
+        self.key_path = os.path.join(support(), "api-key.json")
+        self.uploads, self.outputs = folder("api", "uploads"), folder("api", "outputs")
+        for d in (self.uploads, self.outputs):  # results are kept for a day
+            for f in os.listdir(d):
+                p = os.path.join(d, f)
+                if os.path.isfile(p) and time.time() - os.path.getmtime(p) > 86400:
+                    os.remove(p)
+        self.remote = {}  # job id -> {"name", "type"} of the audio it makes
+        app.jobs.listeners.append(self._job_changed)
+        if app.settings["apiEnabled"]:
+            self.start()
+
+    def key(self):
+        k = read_json(self.key_path, {}).get("key")
+        if not k:
+            k = "cns_" + secrets.token_urlsafe(32)
+            write_json(self.key_path, {"key": k})
+            if os.name != "nt":
+                os.chmod(self.key_path, 0o600)
+        return k
+
+    def rotate(self):
+        write_json(self.key_path, {"key": "cns_" + secrets.token_urlsafe(32)})
+        self.apply()
+
+    def view(self):
+        return {"state": self.state, "error": self.error, "port": self.app.settings["apiPort"], "key": self.key()}
+
+    def apply(self):
+        self.stop()
+        if self.app.settings["apiEnabled"]:
+            self.start()
+        self.app.emit("api", self.view())
+
+    def send(self, msg):
+        p = self.proc
+        if p is None:
+            return
+        with self.lock:
+            try:
+                p.stdin.write(json.dumps(msg) + "\n")
+                p.stdin.flush()
+            except (OSError, ValueError):
+                pass
+
+    def catalog(self):
+        a = self.app
+        return {"voices": [{"id": v["id"], "name": v["name"], "language": v["language"], "seconds": v["seconds"]} for v in a.voices.all() if v["refText"]],
+                "models": {"tts": [{"id": m["id"], "name": m["title"]} for m in a.models.all() if m["path"] and m["kind"] in ("omnivoice", "voxcpm2")
+                                   and re.match(r"^[\w.-]+/[\w.-]+$", m["id"])], "rvc": []}}
+
+    def catalog_changed(self):
+        if self.proc:
+            self.send(dict(self.catalog(), op="catalog"))
+
+    def start(self):
+        self.state, self.error = "starting", None
+        p = self.proc = subprocess.Popen([sys.executable, os.path.join(SOURCES, "cns_api.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True, encoding="utf-8", env=dict(os.environ, CNS_API_ENGINES="1"), **J.NO_WINDOW)
+        threading.Thread(target=self._read, args=(p,), daemon=True).start()
+        threading.Thread(target=lambda: [self.app.log(x.rstrip()) for x in p.stderr], daemon=True).start()
+        self.send(dict(self.catalog(), op="config", key_sha256=hashlib.sha256(self.key().encode()).hexdigest(), uploads_dir=self.uploads,
+                       outputs_dir=self.outputs, port=self.app.settings["apiPort"], devices=[]))
+
+    def stop(self):
+        p, self.proc, self.state = self.proc, None, "off"
+        if p and p.poll() is None:
+            p.kill()
+            p.wait(5)
+
+    def _read(self, p):
+        for line in p.stdout:
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            op = m.get("op")
+            if op == "listening":
+                self.state = "running"
+                self.app.emit("api", self.view())
+            elif op == "error":
+                self.state = "error"
+                self.error = "This port is taken by another program. Choose another one." if m.get("code") == "EADDRINUSE" or self._taken(m) else m.get("msg")
+                self.app.emit("api", self.view())
+            elif op == "submit":
+                try:
+                    self.send({"op": "submitted", "reqId": m["reqId"], "jobId": self._submit(m["kind"], m["params"])})
+                except Exception as e:
+                    self.send({"op": "rejected", "reqId": m.get("reqId"), "error": "rejected: %s" % e})
+            elif op == "stop":
+                try:
+                    self.app.jobs.stop(m["jobId"])
+                except ValueError:
+                    pass
+        if self.proc is p:
+            self.proc, self.state = None, "error"
+            self.app.emit("api", self.view())
+
+    @staticmethod
+    def _taken(m):
+        return os.name == "nt" and m.get("msg") == "cannot listen"  # Windows reports its own error number
+
+    def _submit(self, kind, q):
+        a = self.app
+        if kind == "synthesize":
+            voice, text = q.get("voice"), q["text"]
+            engine = q.get("engine") or "omnivoice"
+            i, e, p, t, pause = MOODS.get(q.get("mood"), MOODS["neutral"])
+            over = {"style": {"intonation": i, "energy": e, "pitch": p, "tone": t, "pauses": pause, "volume": 0}, "speed": q.get("speed") or 1.0}
+            req = a.synth_request(text, voice, q.get("language"), engine, over)
+            if voice and q.get("mood"):
+                req["voice"] = a.voices.mood_spec(voice, q["mood"]) or req["voice"]
+            if engine == "voxcpm2":
+                req["vox"] = {"mode": q.get("mode") or "clone", "instruction": q.get("instruction") or "", "mood": q.get("mood")}
+                req["params"]["style"] = {}
+            name, fmt = uuid.uuid4().hex, q.get("format") or "wav"
+            req["out"] = os.path.join(self.outputs, name + ".wav")
+
+            def run(job):
+                res = a.ask(job, dict(req))
+                out = {"path": req["out"], "seconds": res["seconds"]}
+                if fmt != "wav":
+                    import media
+                    out["path"] = media.export(req["out"], os.path.join(self.outputs, name + media.FORMATS[fmt][0]), fmt)
+                return out
+            return self._remote(a.jobs.submit("synth", text, run, origin="api"), fmt)
+        if kind == "clone":
+            src = next((os.path.join(self.uploads, f) for f in os.listdir(self.uploads) if f.split(".")[0] == q["uploadId"]), None)
+            if not src:
+                raise ValueError("unknown upload")
+            vid = a.voices.create(q["name"])
+            a.op_voices_sample(vid, src)
+            asr, omni = a.models.path("asr"), a.models.path("omnivoice")
+            text, lang = q.get("ref_text") or "", q.get("language")
+            if not text and not asr:
+                shutil.rmtree(a.voices.path(vid))
+                raise ValueError("send ref_text (Whisper is not installed to transcribe the sample)")
+            return self._remote(a.jobs.submit("clone", q["name"], lambda job: dict(a.clone(job, vid, text, lang, False, asr, omni), voice=vid), origin="api"), None)
+        raise ValueError("not available")
+
+    def _remote(self, job, fmt):
+        self.remote[job.id] = fmt
+        self._job_changed(job)
+        return job.id
+
+    def _job_changed(self, job):
+        if self.proc is None or job.id not in self.remote:
+            return
+        fmt = self.remote[job.id]
+        s = {"id": job.id, "kind": "synthesize" if job.kind == "synth" else job.kind, "origin": "api", "progress": job.value, "status": job.status,
+             "state": {"done": "succeeded", "interrupted": "failed"}.get(job.state, job.state)}
+        if job.error:
+            s["error"] = job.error
+        if job.state == "done" and fmt:
+            p = job.result["path"]
+            s["output"] = {"path": p, "name": os.path.basename(p), "bytes": os.path.getsize(p), "type": {"wav": "audio/wav", "m4a": "audio/mp4", "flac": "audio/flac"}[fmt]}
+        self.send({"op": "job", "job": s})

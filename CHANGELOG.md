@@ -1,5 +1,20 @@
 # Changelog
 
+## Windows and Linux 2.2.0 (not released yet)
+
+**Clone'n'Speak runs on Windows and Linux** (`desktop/`, see `desktop/README.md`)
+- The Mac app's interface, palettes, Russian and English, in a window of its own. Voices, moods, text preparation, style
+  sliders, effects, presets, Auto-improve, accent removal, pronunciation training, Audio Tools, music removal, batch
+  speech, jobs and the local API work as on a Mac. Voice folders move between the systems without cloning again.
+- The engine is `Sources/worker.py` itself: `desktop/engine/worker_torch.py` replaces only what touches MLX (OmniVoice and
+  the likeness model on PyTorch, Whisper on CTranslate2).
+- **VoxCPM2 is the second engine**: a new voice from a description, a cloned voice that follows an instruction, an exact
+  copy that continues the sample, 48 kHz, playback while it is still speaking.
+- **Training**: a VoxCPM2 LoRA from your own recordings; it fits a 12 GB card (7.6 GB measured) and can be continued.
+- **Subtitles** for any take, with the time of every word (SRT, VTT, JSON).
+- Not there yet: Convert, Realtime, Voice Blender, Plugins, Bridge, YouTube import, the Seed-VC narrator.
+- Shared code: `cns_api.py` starts on Windows (no SIGHUP) and opens files in binary mode there.
+
 ## 2.1.0
 
 **Moods: a voice that speaks in more than one feeling**

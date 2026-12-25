@@ -105,6 +105,12 @@ SCHEMAS = {
     },
     "pair": {"name": ("raw", True, (1, 200))},   # sanitized afterwards, not rejected
 }
+if os.environ.get("CNS_API_ENGINES") == "1":     # the Windows / Linux app: two speech engines
+    SCHEMAS["synthesize"].update({
+        "engine": ("enum", False, ("omnivoice", "voxcpm2")),
+        "mode": ("enum", False, ("clone", "ultimate")),
+        "instruction": ("str", False, (0, 500)),
+    })
 
 
 def _has_control(s: str) -> bool:
@@ -777,7 +783,7 @@ class _Handler(BaseHTTPRequestHandler):
         fd = None
         try:
             self._expect_continue()
-            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
             f = os.fdopen(fd, "wb")
             fd = None
             with f:
@@ -882,7 +888,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.core.log("output outside outputs dir refused")
             return self._fail(404, "not_found")
         try:
-            fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
         except OSError:
             return self._fail(404, "not_found")
         with os.fdopen(fd, "rb") as f:
@@ -1221,7 +1227,8 @@ def main() -> None:
     state = {"server": None}
     tunnel = TunnelRunner(emit, lambda: (state["server"].bridge_address or (None, None))[1] if state["server"] else None)
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))      # the finally below runs: the tunnel goes with us
-    signal.signal(signal.SIGHUP, lambda *a: sys.exit(0))
+    if hasattr(signal, "SIGHUP"):      # not on Windows
+        signal.signal(signal.SIGHUP, lambda *a: sys.exit(0))
     watch_parent(tunnel)
 
     def handle(msg):

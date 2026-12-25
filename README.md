@@ -12,6 +12,8 @@ recorded by hand or found in a long recording.
 Everything runs locally. There is no cloud, no account and no subscription. The few features that use the network are
 marked Online, ask first and are switched off by Offline mode.
 
+**Windows and Linux:** the same app on PyTorch, with VoxCPM2 as a second engine — see [desktop/README.md](desktop/README.md).
+
 [Русская версия ↓](#русский)
 
 <p align="center">
