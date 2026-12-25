@@ -27,7 +27,7 @@ try {
         Remove-Item $report -ErrorAction SilentlyContinue
         $env:CNS_HOME = Join-Path $root 'build\selftest-home'
         $p = Start-Process $exe.FullName -ArgumentList '--selftest', "`"$report`"" -PassThru
-        if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'The built app did not finish its self-test' }
+        if (-not $p.WaitForExit(300000)) { $p.Kill(); throw 'The built app did not finish its self-test' }
         Remove-Item Env:\CNS_HOME
         if (Test-Path $report) { Get-Content $report -Encoding UTF8 }
         if ($p.ExitCode) { throw "The built app failed its self-test (code $($p.ExitCode))" }

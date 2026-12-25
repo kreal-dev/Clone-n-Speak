@@ -45,7 +45,7 @@ h1, h2, h3, p { margin: 0; }
 
 /* page */
 #main { overflow-y: auto; min-width: 0; outline: none; }
-.page { padding: 24px 28px 28px; display: flex; flex-direction: column; gap: 16px; max-width: 1180px; margin: 0 auto; min-height: 100%; }
+.page { width: 100%; padding: 24px 28px 28px; display: flex; flex-direction: column; gap: 16px; max-width: 1180px; margin: 0 auto; min-height: 100%; }
 .head { display: flex; align-items: flex-start; gap: 16px; }
 .head > div:first-child { min-width: 0; flex: 1; }
 .head h1 { font-size: 28px; line-height: 1.15; font-weight: 700; letter-spacing: -.025em; overflow-wrap: anywhere; }
@@ -142,7 +142,7 @@ input[type=range]::-webkit-slider-thumb { appearance: none; width: 16px; height:
 dialog { border: 1px solid var(--ghostBorder); border-radius: 16px; background: var(--surface); color: var(--text); padding: 22px 24px; width: min(560px, calc(100vw - 60px)); max-height: calc(100vh - 60px); box-shadow: 0 24px 60px #0008; }
 dialog.wide { width: min(860px, calc(100vw - 60px)); } dialog::backdrop { background: #0007; }
 dialog > .col { gap: 14px; } dialog h2 { font-size: 18px; font-weight: 650; }
-#toasts { position: fixed; right: 20px; bottom: 20px; z-index: 60; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; }
+#toasts { position: fixed; inset: auto 20px 20px auto; margin: 0; padding: 0; border: 0; background: none; color: inherit; overflow: visible; z-index: 60; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; }
 .toast { max-width: 440px; background: var(--surface); border: 1px solid var(--ghostBorder); border-left: 3px solid var(--accent); border-radius: 10px; padding: 10px 14px; box-shadow: 0 8px 24px #0005; user-select: text; overflow-wrap: anywhere; } .toast.err { border-left-color: var(--err); color: var(--text); }
 @media (max-width: 1080px) { .split { grid-template-columns: 220px minmax(0, 1fr); gap: 16px; } .page { padding: 20px; } }
 @media (max-width: 1000px) { .split { grid-template-columns: minmax(0, 1fr); } .split > .card { position: static; max-height: 260px; } .split .scroll { min-height: 0; } }

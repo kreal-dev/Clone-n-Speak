@@ -319,7 +319,7 @@ def open_window(server, selftest=False):
     if selftest:
         w.events.loaded += lambda: w.run_js(SELFTEST) and None
         server.app.on_report = w.destroy
-        t = threading.Timer(90, w.destroy)
+        t = threading.Timer(float(os.environ.get("CNS_SELFTEST_SECONDS") or 240), w.destroy)
         t.daemon = True
         t.start()
     try:

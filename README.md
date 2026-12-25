@@ -46,7 +46,7 @@ downloads the models you choose. On Windows that took 5 minutes on a fast connec
 - *macOS:* double-click **Allow Clone'n'Speak to open** in the disk image, or run
   `xattr -dr com.apple.quarantine "/Applications/Clone'n'Speak.app"`, or *System Settings → Privacy & Security → Open Anyway*.
 - *Windows:* if SmartScreen stops it, **More info → Run anyway**.
-- *Linux:* if the file does not start, install FUSE (`sudo apt install libfuse2`) or run it with `--appimage-extract-and-run`.
+- *Linux:* if the file does not start, install FUSE (`sudo apt install fuse3`) or run it with `--appimage-extract-and-run`.
 
 ## What it does
 
@@ -203,7 +203,7 @@ the rights holders before commercial use. **htdemucs** is under the MIT license 
   `xattr -dr com.apple.quarantine "/Applications/Clone'n'Speak.app"`, или «Системные настройки» → «Конфиденциальность и
   безопасность» → «Всё равно открыть».
 - *Windows:* если вмешается SmartScreen — **«Подробнее» → «Выполнить в любом случае»**.
-- *Linux:* если файл не запускается, поставьте FUSE (`sudo apt install libfuse2`) или запустите с `--appimage-extract-and-run`.
+- *Linux:* если файл не запускается, поставьте FUSE (`sudo apt install fuse3`) или запустите с `--appimage-extract-and-run`.
 
 ## Что умеет
 

@@ -324,6 +324,38 @@ class Workbench(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Allow this plugin"):
             a.plugins.prepare(pid, "gain", {"audio": wav}, False)
 
+    @unittest.skipIf(os.name == "nt", "symbolic links and bubblewrap")
+    def test_plugin_sandbox_sees_python_through_its_links(self):
+        import plugins
+        import runtime
+        root = os.path.join(HOME, "py")   # uv: runtime/bin/python -> python/cpython-3.12/bin/python, a link to cpython-3.12.16
+        os.makedirs(os.path.join(root, "cpython-3.12.16", "bin"))
+        os.makedirs(os.path.join(root, "runtime", "bin"))
+        open(os.path.join(root, "cpython-3.12.16", "bin", "python"), "w").close()
+        os.symlink("cpython-3.12.16", os.path.join(root, "cpython-3.12"))
+        py = os.path.join(root, "runtime", "bin", "python")
+        os.symlink(os.path.join(root, "cpython-3.12", "bin", "python"), py)
+        real, p = runtime.python, plugins.Plugins.__new__(plugins.Plugins)
+        p._bwrap, runtime.python = "bwrap", lambda: py
+        try:
+            cmd = p.command({"path": "/p", "action": "a", "network": False, "files": []}, "/w", "/d")
+        finally:
+            runtime.python = real
+        for d in ("runtime", "cpython-3.12", "cpython-3.12.16"):
+            self.assertIn(os.path.join(root, d), cmd)
+        self.assertNotIn("--share-net", cmd)
+
+    def test_batch_without_a_folder_gets_one(self):
+        made = []
+        a, submit = self.app, self.app.jobs.submit
+        a.jobs.submit = lambda kind, title, run, **kw: made.append(kind) or type("J", (), {"id": "x"})
+        request, a.synth_request = a.synth_request, lambda *x: {}
+        try:
+            self.assertEqual(a.op_batch_start(text="One line."), "x")
+        finally:
+            a.jobs.submit, a.synth_request = submit, request
+        self.assertEqual((made, len(os.listdir(os.path.join(store.outputs(a.settings), "Batch")))), (["batch"], 1))
+
     def test_bridge_takes_only_a_cloudflare_address(self):
         from bridge import ADDRESS
         self.assertEqual(ADDRESS.search("2026 INF |  https://three-word-name.trycloudflare.com   |").group(1), "three-word-name.trycloudflare.com")

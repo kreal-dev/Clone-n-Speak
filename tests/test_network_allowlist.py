@@ -60,7 +60,8 @@ EXPECTED = {
     "OVBridge.h": (1, "Bridge's interface: one comment naming the tunnel program; no network code"),
     "OVYouTubeSheet.h": (1, "names yt-dlp in the API comment; the download runs through OVProRun (yt_import kind)"),
     "OVYouTubeSheet.m": (9, "YouTube import sheet: link check and yt-dlp version text; the download itself is the yt_import job (cns_ytdl.py)"),
-    "cns_api.py": (6, "local API / Bridge listeners on 127.0.0.1, server side only (no outgoing calls); it also owns the Bridge "
+    "cns_api.py": (7, "local API / Bridge listeners on 127.0.0.1, server side only (no outgoing calls; one line keeps other programs "
+                      "off its port on Windows); it also owns the Bridge "
                       "tunnel program (the file name and path markers) so the tunnel ends with the server, only after OVBridge "
                       "verified it and only when the app sends tunnel_start"),
 }

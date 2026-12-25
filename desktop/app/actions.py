@@ -715,8 +715,8 @@ class Actions(Studio):
     # batch
     def op_batch_start(self, mode="lines", path=None, text=None, out_dir="", voice=None, language=None, fmt="wav", skip=True):
         plan = cns_batch.cmd_batch_plan(dict({"mode": mode, "ext": media.FORMATS[fmt][0][1:]}, **({"path": path} if path else {"text": text or ""})))
-        if not out_dir:
-            raise ValueError("Choose a folder for the audio files.")
+        if not out_dir:   # a folder of its own for every batch
+            out_dir = os.path.join(outputs(self.settings), "Batch", time.strftime("%Y-%m-%d %H.%M.%S"))
         os.makedirs(out_dir, exist_ok=True)
         engine = "voxcpm2" if self.settings["engine"] == "voxcpm2" else "omnivoice"
         base = self.synth_request("-", voice, language, engine)

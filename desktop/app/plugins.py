@@ -99,8 +99,12 @@ class Plugins:
         if s["network"]:
             ro += [p for p in ("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/ssl", "/etc/ca-certificates", "/etc/pki", "/run/systemd/resolve") if os.path.exists(p)]
         py = os.path.dirname(os.path.dirname(run[0]))
-        base = os.path.dirname(os.path.dirname(os.path.realpath(run[0])))   # the Python the environment was made from
-        ro += [py, base, s["path"]] + [os.path.join(SOURCES, f) for f in ("cns_plugin_host.py", "cns_plugins.py", "cns_proto.py")] + s["files"]
+        # the Python the environment was made from, under every name the links on the way use
+        bases, at = [os.path.dirname(os.path.dirname(os.path.realpath(run[0])))], run[0]
+        while os.path.islink(at):
+            at = os.path.normpath(os.path.join(os.path.dirname(at), os.readlink(at)))
+            bases.append(os.path.dirname(os.path.dirname(at)))
+        ro += [py] + bases + [s["path"]] + [os.path.join(SOURCES, f) for f in ("cns_plugin_host.py", "cns_plugins.py", "cns_proto.py")] + s["files"]
         cmd = [self._bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
         cmd += ["--share-net"] if s["network"] else []
         for p in dict.fromkeys(ro):

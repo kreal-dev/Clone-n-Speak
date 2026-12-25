@@ -213,7 +213,9 @@ export function avatar(name, big) {
 // ---------------------------------------------------------------- notices, menus, dialogs
 export function toast(text, bad) {
   const t = h('div.toast', { class: bad ? 'err' : '' }, text);
-  document.getElementById('toasts').append(t);
+  const box = document.getElementById('toasts');
+  box.append(t);
+  if (box.showPopover) { if (box.matches(':popover-open')) box.hidePopover(); box.showPopover(); }   // above an open dialog
   setTimeout(() => t.remove(), bad ? 9000 : 4500);
 }
 let pop = null;

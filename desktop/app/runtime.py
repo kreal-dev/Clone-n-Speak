@@ -176,6 +176,8 @@ class Runtime:
         """missing | old (the app was updated and wants other packages) | ready."""
         m, own = read_json(self.marker, {}), os.path.isfile(_python_in(home()))
         state = "ready" if own and m.get("packages") == wanted() else "old" if own and m else "missing"
+        if state == "missing" and own and os.environ.get("CNS_RUNTIME"):   # an environment someone made by hand
+            state, m = "ready", {"build": "cuda" if self.gpu else "cpu"}
         if state == "missing" and not FROZEN and not own:   # a developer's checkout run from the finished environment
             import importlib.util
             if importlib.util.find_spec("omnivoice") and importlib.util.find_spec("torch"):

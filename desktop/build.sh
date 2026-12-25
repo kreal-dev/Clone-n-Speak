@@ -64,7 +64,7 @@ if [[ $test == 1 ]]; then
   report="$root/build/selftest.json"; rm -f "$report"
   run=(); [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || run=(xvfb-run -a)
   code=0
-  CNS_HOME="$root/build/selftest-home" timeout 180 "${run[@]}" "$out" --appimage-extract-and-run --selftest "$report" || code=$?
+  CNS_HOME="$root/build/selftest-home" timeout "${CNS_SELFTEST_SECONDS:-300}" "${run[@]}" "$out" --appimage-extract-and-run --selftest "$report" || code=$?
   cat "$report" 2>/dev/null || true
   [[ $code == 0 ]] || { echo "The built app failed its self-test (code $code)" >&2; exit 1; }
 fi

@@ -18,7 +18,7 @@ export function page() {
     refresh();
   };
   const refreshList = () => fill(list, S.voices.map(v => h('button.vrow', { type: 'button', 'aria-current': String(v.id === current), onclick: () => { current = v.id; trimming = false; refresh(); } }, avatar(v.name),
-    h('div.grow', null, h('div.b.ell', null, v.name), p('muted small ell', v.reference ? [clock(v.seconds), v.language && langName(v.language), !v.ready && L('not cloned')].filter(Boolean).join(' · ') : L('No sample yet.'))))));
+    h('div.grow', null, h('div.b.ell', null, v.name), p('muted small ell', v.reference ? [clock(v.seconds), v.language && langName(v.language), !cloned(v) && L('not cloned')].filter(Boolean).join(' · ') : L('No sample yet.'))))));
 
   function refresh() {
     if (!voice()) current = (S.voices.find(v => v.id === S.settings.voiceId) || S.voices[0])?.id || null;
@@ -50,8 +50,8 @@ export function page() {
     const rec = recorder(status, async r => { await put(r.path); if (r.cut) toast(L('The recording reached the limit and was cut at the last pause (%@). Listen to it and enter (or transcribe) the text.', clock(r.seconds))); });
     const limit = select([[15, L('15 s')], [30, L('30 s')], [60, L('1 min')], [180, L('3 min')]], S.settings.recordLimit, x => set({ recordLimit: +x }), { 'aria-label': L('Recording length'), title: L('Recording length') });
     const busy = progressLine(() => S.jobs.find(j => j.kind === 'tools' && active(j)));
-    status.textContent = v.reference ? (v.ready ? L('Sample saved') : L('New sample (not applied yet)')) + ' · ' + clock(v.seconds) : L('No sample yet.');
-    const c = card('audio-lines', L('Voice sample'), v.ready && badge(L('OK'), 'ok'),
+    status.textContent = v.reference ? (cloned(v) ? L('Sample saved') : L('New sample (not applied yet)')) + ' · ' + clock(v.seconds) : L('No sample yet.');
+    const c = card('audio-lines', L('Voice sample'), cloned(v) && badge(L('OK'), 'ok'),
       drop(L('Drop a recording here'), L('WAV, MP3, M4A, FLAC · 3–10 s · or click to choose'), ([f]) => put(f)),
       div('row', src && playBtn(src), status, limit, rec, btn('', 'download', async () => { const r = await importYouTube(); if (r) put(r.path); }, '', L('From YouTube…'))), checkBox, waveBox, advice, busy);
     if (!v.reference) return c;
@@ -127,8 +127,8 @@ export function page() {
       if (!asr) return nav('models');
       const r = await task('voices.transcribe', { id: v.id, language: v.languageAuto ? null : v.language });
       if (r) { ta.value = r.text; toast(L('Text transcribed — check it and correct it if needed.')); }
-    }), btn(v.ready ? L('Re-clone voice') : L('Clone voice'), 'speech', () => clone(ta.value.trim()), 'cta'),
-      v.ready && btn(L('Speak'), 'arrow-right', async () => { await set({ voiceId: v.id }); nav('synth'); })), busy, note);
+    }), btn(cloned(v) ? L('Re-clone voice') : L('Clone voice'), 'speech', () => clone(ta.value.trim()), 'cta'),
+      cloned(v) && btn(L('Speak'), 'arrow-right', async () => { await set({ voiceId: v.id }); nav('synth'); })), busy, note);
   }
 
   // ---------------------------------------------------------------- moods
@@ -201,6 +201,9 @@ export function page() {
   on('voices models', root, refresh);
   return root;
 }
+
+/** OmniVoice speaks from a profile made by cloning; VoxCPM2 alone needs only the sample and its text. */
+function cloned(v) { return v.ready || !!v.refText && !model('omnivoice'); }
 
 /** Record / Stop button with the level in `status`. */
 function recorder(status, ondone, limit, cls = '') {
