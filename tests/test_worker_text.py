@@ -137,7 +137,12 @@ class UkrainianStress(unittest.TestCase):
         self.assertEqual(worker.encode_stress("ви́шивка", "combining"), "ви́шивка")
 
     def test_marks_never_reach_the_model(self):
-        self.assertEqual(worker.STRESS_NOTATION, "none")
+        self.assertIsNone(worker.STRESS_NOTATION)
+        self.assertEqual(worker.stress_for_model("ви́шивка", "uk"), "вишивка")
+        self.assertEqual(worker.stress_for_model("не дуси́! [laughter]", "ru"), "не дусИ! [laughter]")
+        self.assertEqual(worker.stress_for_model("Olá, José", "pt"), "Olá, José")
+        self.assertEqual(worker.hand_stress("Как? Не дуси́! [laughter]"), ([(2, "дуси", 2, 2)], 3))
+        self.assertEqual(worker.hand_stress("Без знаков")[0], [])
         self.assertEqual(worker.encode_stress("Ви́шивка та жака́рд"), "Вишивка та жакард")
 
     def test_hand_marked_words_weigh_more_in_the_judge(self):
@@ -207,6 +212,31 @@ class AccentRemoval(unittest.TestCase):
         self.assertNotIn("[", bridge)
         self.assertGreaterEqual(len(bridge), 90)
         self.assertIsNone(worker.bridge_text("az", "Salam!"))  # too short to learn from
+
+
+class Squeak(unittest.TestCase):
+    """A calm sentence in which one word leaps almost an octave, as if in surprise, is said again."""
+
+    def voice(self, leap):
+        try:
+            import numpy as np
+            import scipy  # noqa: F401
+        except ImportError:
+            self.skipTest("needs numpy and scipy")
+        f = np.full(worker.SR * 2, 117.0)
+        f[worker.SR:worker.SR + int(.12 * worker.SR)] *= 2 ** (leap / 12)
+        phase = 2 * np.pi * np.cumsum(f) / worker.SR
+        return sum(np.sin(k * phase) / k for k in range(1, 6)).astype(np.float32) * .2
+
+    def test_the_leap_is_measured(self):
+        self.assertLess(worker.squeak(self.voice(0)), 1)
+        self.assertLess(worker.squeak(self.voice(5)), worker.SQUEAK)
+        self.assertGreater(worker.squeak(self.voice(11)), worker.SQUEAK)
+
+    def test_questions_laughter_and_tone_languages_may_leap(self):
+        self.assertTrue(worker.calm_text("Это мой голос.", "ru"))
+        for text, language in (("Это ты?", "ru"), ("Ну да [laughter]", "ru"), ("你好", "zh")):
+            self.assertFalse(worker.calm_text(text, language))
 
 
 class Messages(unittest.TestCase):

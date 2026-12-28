@@ -64,6 +64,7 @@ NSNotificationName const OVPrivacyWillDeleteAppDataNotification = @"OVPrivacyWil
         Src(@"OVNetwork.h", @"internal", @"the gate itself; sends nothing"),
         Src(@"OVNetwork.m", @"internal", @"the gate itself; sends nothing"),
         Src(@"OVPrivacyCatalog.m", @"internal", @"this catalog: descriptions only"),
+        Src(@"OVNotify.m", @"internal", @"notifications of this Mac about finished work; sends nothing"),
         Src(@"cns_net.py", @"internal", @"the gate for Python processes; sends nothing"),
         Src(@"worker.py", dl, @"speaker model and Seed-VC downloads; cached only while Offline mode is on"),
         Src(@"cns_separate.py", dl, @"music-removal model, pinned address and checksum"),
@@ -95,11 +96,13 @@ NSNotificationName const OVPrivacyWillDeleteAppDataNotification = @"OVPrivacyWil
 
 + (NSArray<NSDictionary *> *)locations {
     NSString *s = [OVPaths support];
+    BOOL own = [[OVPaths outputs] isEqualToString:[OVPaths defaultOutputs]];   // a folder the user chose may hold other files
     return @[
         Loc(@"voices", L(@"Voices and recordings"), [OVPaths voices], YES,
             L(@"Delete all voices and recordings? They are moved to the Trash.")),
-        Loc(@"outputs", L(@"Generated audio"), [OVPaths outputs], YES,
-            L(@"Delete all generated audio? It is moved to the Trash.")),
+        Loc(@"outputs", L(@"Generated audio"), [OVPaths outputs], own, own
+            ? L(@"Delete all generated audio? It is moved to the Trash.")
+            : L(@"This is a folder you chose and it may hold other files. Delete recordings from the history instead.")),
         Loc(@"history", L(@"History and jobs"), [OVPaths jobs], YES,
             L(@"Delete job history? Audio you generated is kept.")),
         Loc(@"logs", L(@"Logs"), [OVPaths logs], YES,

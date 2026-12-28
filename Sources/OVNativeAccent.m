@@ -1,10 +1,25 @@
 #import "OVNativeAccent.h"
+#import "OVModels.h"
+#import "OVStore.h"
 #import "OVPaths.h"
 #import "OVRuntime.h"
 #import "OVJobs.h"
 #import "OVLocale.h"
+#import "OVPauseTag.h"
 
 NSNotificationName const OVNativeAccentDidChangeNotification = @"OVNativeAccentDidChange";
+
+OVAccentLine OVAccentLineFor(NSString *recorded, NSString *spoken, BOOL accented, BOOL trained, BOOL installed, BOOL enabled, BOOL narrated, BOOL direct) {
+    if (!recorded || !spoken || ([recorded isEqualToString:spoken] && !accented)) return OVAccentLineRecorded;
+    if (direct) return [recorded isEqualToString:spoken] ? OVAccentLineRecorded : OVAccentLineKeeps;
+    if (trained) return OVAccentLineInVoice;
+    if (!enabled) return [recorded isEqualToString:spoken] ? OVAccentLineRecorded : OVAccentLineOff;
+    return installed || !narrated ? OVAccentLineInVoice : OVAccentLineDownload;
+}
+
+BOOL OVSetupIsNewUser(BOOL engineMissing, BOOL hasSpeechModel, NSUInteger voices, NSUInteger takes) {
+    return (engineMissing || !hasSpeechModel) && !voices && !takes;
+}
 
 @interface OVNativeAccent ()
 @property (readwrite) double progress;
@@ -63,6 +78,36 @@ NSNotificationName const OVNativeAccentDidChangeNotification = @"OVNativeAccentD
 
 - (NSDictionary *)workerSpec {
     return self.installed ? @{@"python": [self python], @"dir": [OVPaths accent]} : nil;
+}
+
++ (void)attach:(NSMutableDictionary *)request {
+    // a stress placed by hand (дуси́) is listened to after the phrase is spoken: that takes Whisper
+    if ([request[@"text"] isKindOfClass:NSString.class] && [[request[@"text"] decomposedStringWithCanonicalMapping] containsString:@"\u0301"] &&
+        !request[@"improve"] && !request[@"asr_path"] && [OVModels shared].asrModel.localPath) request[@"asr_path"] = [OVModels shared].asrModel.localPath;
+    if (![request[@"voice"] isKindOfClass:NSDictionary.class] || !request[@"voice"][@"adapt_prompt"]) {
+        [self attachForEmotion:request];
+        return;
+    }
+    NSString *asr = [OVModels shared].asrModel.localPath;   // for Auto-improve and for training's check
+    if (asr) request[@"asr_path"] = asr;
+    NSDictionary *seedvc = [OVNativeAccent shared].workerSpec;
+    if (!seedvc || !OVSettings.adaptAccent) return;   // switched off: a trained language is spoken from its sample as before
+    request[@"native"] = seedvc;
+    if ([request[@"vox"][@"live"] boolValue]) {   // nothing to play until the takes are in the person's voice
+        NSMutableDictionary *vox = [request[@"vox"] mutableCopy];
+        vox[@"live"] = @NO;
+        request[@"vox"] = vox;
+    }
+}
+
+/// The person's own language: OmniVoice's emotion samples are re-voiced by Seed-VC (cns_emotion). Without an
+/// adapt_prompt the engine removes no accent from the text, so `native` changes nothing else.
++ (void)attachForEmotion:(NSMutableDictionary *)request {
+    NSString *text = [request[@"text"] isKindOfClass:NSString.class] ? request[@"text"] : @"";
+    if ([request[@"engine"] isEqual:@"voxcpm2"]) return;   // told its emotion in words: no samples
+    if (!request[@"emotion"] && ![OVEmotionRegex() firstMatchInString:text options:0 range:NSMakeRange(0, text.length)]) return;
+    NSDictionary *seedvc = [OVNativeAccent shared].workerSpec;
+    if (seedvc) request[@"native"] = seedvc;
 }
 
 - (void)changed { [NSNotificationCenter.defaultCenter postNotificationName:OVNativeAccentDidChangeNotification object:self]; }

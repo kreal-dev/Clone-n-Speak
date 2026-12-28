@@ -14,6 +14,7 @@
 #import "OVExport.h"
 #import "OVYouTubeSheet.h"
 #import "OVRvcStore.h"
+#import "OVStemsCard.h"
 
 static const NSUInteger kMaxBatch = 200;
 static const NSTimeInterval kMaxSeconds = 2 * 3600;
@@ -53,7 +54,7 @@ static void SetEnabledDeep(NSView *v, BOOL on, NSArray<NSView *> *skip) {
 @property (nonatomic) NSArray<OVVoice *> *voices;
 // settings
 @property (nonatomic) NSView *rvcSettings, *seedSettings;
-@property (nonatomic) OVSliderRow *pitchRow, *indexRow, *protectRow, *volumeRow, *quefRow, *timbreRow, *autotuneRow, *cleanRow, *stepsRow;
+@property (nonatomic) OVSliderRow *pitchRow, *indexRow, *protectRow, *volumeRow, *quefRow, *timbreRow, *autotuneRow, *cleanRow, *stepsRow, *cfgRow, *lengthRow;
 @property (nonatomic) OVSegmented *f0Picker;
 @property (nonatomic) NSTextField *f0Hint;
 @property (nonatomic) OVSwitch *formantSwitch, *autotuneSwitch;
@@ -62,7 +63,7 @@ static void SetEnabledDeep(NSView *v, BOOL on, NSArray<NSView *> *skip) {
 // gate + run
 @property (nonatomic) NSView *gateRvc, *gateSeed, *body;
 @property (nonatomic) BOOL readyRvc, readySeed, starting, built;
-@property (nonatomic) NSButton *runButton, *stopButton, *revealButton, *againButton;
+@property (nonatomic) NSButton *runButton, *stopButton, *revealButton, *againButton, *saveButton;
 @property (nonatomic) NSProgressIndicator *runBar;
 @property (nonatomic) NSTextField *runStatus, *memoryNote;
 @property (nonatomic) OVJob *job;
@@ -129,6 +130,8 @@ static void SetEnabledDeep(NSView *v, BOOL on, NSArray<NSView *> *skip) {
                                   OVHStack(@[OVGhostButton(L(@"Clear list"), @"trash", self, @selector(clearBatch:)), OVSpacer()], 8)], 8);
     NSMutableArray *topRow = [NSMutableArray arrayWithObjects:self.modePicker, OVSpacer(), nil];
     [topRow insertObject:OVGhostButton(L(@"From YouTube…"), @"play.rectangle", self, @selector(fromYouTube:)) atIndex:1];
+    [topRow insertObject:OVMenuButton(OVGhostButton(L(@"Take from history"), @"clock.arrow.circlepath", nil, NULL), [NSMenu new],
+                                      ^(NSMenu *m) { [weakSelf fillHistoryMenu:m]; }) atIndex:1];
     NSView *c1 = OVFillStack(@[OVHStack(topRow, 8), zone, self.singleBox, self.batchBox], 12);
 
     // 2 Target voice
@@ -211,7 +214,9 @@ static void SetEnabledDeep(NSView *v, BOOL on, NSArray<NSView *> *skip) {
 
     // Seed-VC
     self.stepsRow = [self sliderTitle:L(@"Diffusion steps") hint:L(@"More steps sound cleaner and take longer. About 3.5 s of work per second of audio at 50 steps.") key:@"convert.steps" def:50 min:10 max:100 step:1 format:@"%.0f" integer:YES];
-    self.seedSettings = OVFillStack(@[self.stepsRow], 12);
+    self.cfgRow = [self sliderTitle:L(@"Guidance") hint:L(@"How strongly the result follows the voice sample. 0.7 is a good start.") key:@"convert.cfg" def:0.7 min:0 max:1.5 step:0.05 format:@"%.2f" integer:NO];
+    self.lengthRow = [self sliderTitle:L(@"Length") hint:L(@"Below 1 makes the speech faster, above 1 slower.") key:@"convert.length" def:1 min:0.5 max:2 step:0.05 format:@"%.2f" integer:NO];
+    self.seedSettings = OVFillStack(@[self.stepsRow, self.cfgRow, self.lengthRow], 12);
     NSView *c3 = OVFillStack(@[self.rvcSettings, self.seedSettings], 16);
 
     // 4 Result
@@ -231,8 +236,9 @@ static void SetEnabledDeep(NSView *v, BOOL on, NSArray<NSView *> *skip) {
     self.resultList = OVVStack(@[], 6);
     self.resultList.alignment = NSLayoutAttributeWidth;
     self.batchResult = self.resultList;
+    self.saveButton = OVGhostButton(L(@"Save as…"), @"square.and.arrow.down", self, @selector(saveResult:));
     self.resultBox = OVFillStack(@[self.singleResult, self.batchResult,
-                                   OVHStack(@[self.revealButton, self.againButton, OVSpacer()], 8)], 10);
+                                   OVHStack(@[self.saveButton, self.revealButton, self.againButton, OVSpacer()], 8)], 10);
     self.resultBox.hidden = YES;
     NSView *c4 = OVFillStack(@[OVHStack(@[self.runButton, self.stopButton, OVSpacer()], 8), self.memoryNote, self.runBar, self.runStatus, self.resultBox], 12);
 
@@ -270,7 +276,11 @@ static void SetEnabledDeep(NSView *v, BOOL on, NSArray<NSView *> *skip) {
     if (![m isKindOfClass:NSString.class] || !m.length) return;
     [D() setObject:m forKey:@"convert.model"];
     [D() removeObjectForKey:@"OVConvertPendingRvcModel"];
+    // the page is kept between visits: a model was asked for, so the cloned-voice target gives way
+    [D() setBool:NO forKey:@"convert.clone"];
+    self.targetPicker.selectedIndex = 0;
     [self reloadTargets];
+    [self updateUI];
 }
 
 - (void)viewWillAppear {
@@ -351,6 +361,23 @@ static void SetEnabledDeep(NSView *v, BOOL on, NSArray<NSView *> *skip) {
             [s updateUI];
         });
     });
+}
+
+- (void)fillHistoryMenu:(NSMenu *)menu {
+    [menu removeAllItems];
+    for (OVGeneration *g in OVHistory.shared.all) {
+        if (menu.numberOfItems >= 20) break;
+        NSString *t = [g.text.length ? g.text : g.path.lastPathComponent stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        if (t.length > 48) t = [[t substringToIndex:[t rangeOfComposedCharacterSequenceAtIndex:47].location] stringByAppendingString:@"…"];
+        NSMenuItem *it = [menu addItemWithTitle:[NSString stringWithFormat:@"%@ · %@", t, OVFormatDuration(g.seconds)] action:@selector(takeHistory:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = g.path;
+    }
+    if (!menu.numberOfItems) [menu addItemWithTitle:L(@"Nothing in the history yet.") action:nil keyEquivalent:@""].enabled = NO;
+}
+- (void)takeHistory:(NSMenuItem *)item {
+    NSString *p = item.representedObject;
+    if (p.length) [self addFiles:@[[NSURL fileURLWithPath:p]]];
 }
 
 - (void)rebuildBatch {
@@ -545,6 +572,8 @@ static void SetEnabledDeep(NSView *v, BOOL on, NSArray<NSView *> *skip) {
         r[@"input"] = self.sourcePath;
         r[@"target"] = v.referencePath;
         r[@"steps"] = @((NSInteger)self.stepsRow.value);
+        r[@"cfg_rate"] = @(self.cfgRow.value);
+        r[@"length_adjust"] = @(self.lengthRow.value);
         r[@"_name"] = self.sourcePath.lastPathComponent;
         return r;
     }
@@ -655,6 +684,7 @@ static void SetEnabledDeep(NSView *v, BOOL on, NSArray<NSView *> *skip) {
     self.resultBox.hidden = NO;
     self.singleResult.hidden = batch;
     self.batchResult.hidden = !batch;
+    self.saveButton.hidden = batch;   // a batch has one "Save as…" per file
     if (!batch) {
         NSString *input = job.request[@"input"];
         NSString *orig = nil;
@@ -675,7 +705,9 @@ static void SetEnabledDeep(NSView *v, BOOL on, NSArray<NSView *> *skip) {
         [l setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
         NSButton *play = OVIconButton(@"play.fill", [NSString stringWithFormat:L(@"Play %@"), out.lastPathComponent], self, @selector(playResultRow:));
         play.tag = i++;
-        [self addResultRow:OVHStack(@[OVSymbol(@"checkmark.circle.fill", 14, OVColor(OVRoleOK)), l, OVSpacer(), play], 8)];
+        NSButton *save = OVSmallPill(OVGhostButton(L(@"Save as…"), @"square.and.arrow.down", self, @selector(saveResultRow:)));
+        save.tag = play.tag;
+        [self addResultRow:OVHStack(@[OVSymbol(@"checkmark.circle.fill", 14, OVColor(OVRoleOK)), l, OVSpacer(), play, save], 8)];
     }
     for (NSDictionary *f in [job.result[@"failed"] isKindOfClass:NSArray.class] ? job.result[@"failed"] : @[]) {
         NSString *name = [f[@"input"] lastPathComponent] ?: @"";
@@ -691,6 +723,19 @@ static void SetEnabledDeep(NSView *v, BOOL on, NSArray<NSView *> *skip) {
 
 - (void)playResultRow:(NSButton *)b {
     if (b.tag >= 0 && b.tag < (NSInteger)self.resultFiles.count) [OVPlayer.shared toggle:self.resultFiles[b.tag]];
+}
+
+- (void)saveResult:(id)sender { [self saveAs:self.resultFiles.firstObject]; }
+- (void)saveResultRow:(NSButton *)b {
+    if (b.tag >= 0 && b.tag < (NSInteger)self.resultFiles.count) [self saveAs:self.resultFiles[b.tag]];
+}
+- (void)saveAs:(NSString *)path {
+    if (!path.length) return;
+    __weak typeof(self) w = self;
+    OVSaveAudioAs(path, ^(NSString *status) {
+        w.runStatus.stringValue = status;
+        w.runStatus.hidden = NO;
+    });
 }
 
 - (void)reveal:(id)sender {

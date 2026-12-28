@@ -15,7 +15,11 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)voices;         // …/voices
 + (NSString *)logs;           // …/logs
 + (NSString *)workerScript;   // …/runtime/worker.py
-+ (NSString *)outputs;        // ~/Music/Clone'n'Speak
++ (NSString *)outputs;        // where recordings go: the folder chosen in Settings while it is there, else defaultOutputs
++ (NSString *)defaultOutputs; // ~/Music/Clone'n'Speak
++ (void)setOutputsOverride:(nullable NSString *)path;   // nil = back to the default
++ (nullable NSString *)outputsWarning;                  // set when the chosen folder can't be used
++ (NSString *)voxTraining;    // …/training (voices taught to VoxCPM2: <name>/step-N)
 + (NSString *)jobs;           // …/jobs (the task manager's records)
 + (NSString *)engines;       // …/engines (pro engines, downloaded on demand)
 + (NSString *)proEngine;     // …/engines/pro (Python 3.11 env for the 16 GB tier)

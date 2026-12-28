@@ -5,6 +5,8 @@
 #import "OVLocale.h"
 #import "OVNetwork.h"
 #import "OVWorker.h"
+#import "OVNotify.h"
+#import "OVVoiceCatalog.h"
 
 NSNotificationName const OVModelsDidChangeNotification = @"OVModelsDidChange";
 
@@ -92,11 +94,52 @@ static NSString *const kBaseRepo = @"k2-fsa/OmniVoice";
     return c && [c.scheme.lowercaseString isEqualToString:@"https"] && c.host.length > 0;
 }
 
++ (NSArray<NSString *> *)searchFolders {
+    NSMutableArray *a = [NSMutableArray arrayWithObject:[self hubCache]];
+    NSString *usual = [self hubCacheWithOverride:nil environment:NSProcessInfo.processInfo.environment home:NSHomeDirectory()];
+    NSArray *more = [NSUserDefaults.standardUserDefaults arrayForKey:@"modelFolders"] ?: @[];
+    for (id f in [@[usual] arrayByAddingObjectsFromArray:more])
+        if ([f isKindOfClass:NSString.class] && [f length] && ![a containsObject:f]) [a addObject:f];
+    return a;
+}
+
+static NSString *RepoFolderName(NSString *repo) {
+    return [@"models--" stringByAppendingString:[repo stringByReplacingOccurrencesOfString:@"/" withString:@"--"]];
+}
+
++ (NSString *)snapshotOfRepo:(NSString *)repo inFolders:(NSArray<NSString *> *)folders complete:(BOOL (^)(NSString *))complete {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *folder in folders) {
+        NSString *root = [folder stringByAppendingPathComponent:RepoFolderName(repo)];
+        NSString *snaps = [root stringByAppendingPathComponent:@"snapshots"];
+        NSString *ref = [[NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"refs/main"]
+                                                   encoding:NSUTF8StringEncoding error:nil]
+                         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSMutableArray *order = [NSMutableArray array];
+        if (ref.length) [order addObject:ref];
+        [order addObjectsFromArray:[fm contentsOfDirectoryAtPath:snaps error:nil] ?: @[]];
+        for (NSString *snap in order) {
+            NSString *dir = [snaps stringByAppendingPathComponent:snap];
+            if (complete(dir)) return dir;
+        }
+    }
+    return nil;
+}
+
++ (NSString *)disconnectedVolumeForRepo:(NSString *)repo locations:(NSDictionary<NSString *, NSString *> *)locations
+                            volumesRoot:(NSString *)volumesRoot {
+    NSString *folder = locations[repo];
+    return [folder isKindOfClass:NSString.class] ? [self disconnectedVolumeForFolder:folder volumesRoot:volumesRoot] : nil;
+}
+
+static double GB(void) { return NSProcessInfo.processInfo.physicalMemory / 1073741824.0; }
+
 static OVModel *M(NSString *repo, NSString *title, NSString *details, OVModelKind kind, double gb, BOOL rec) {
     OVModel *m = [OVModel new];
     m.repo = repo; m.title = title; m.details = details; m.kind = kind;
     m.approxBytes = (long long)(gb * 1e9); m.recommended = rec;
     m.languages = @[];
+    m.needs = @[];
     return m;
 }
 
@@ -116,6 +159,12 @@ static OVModel *M(NSString *repo, NSString *title, NSString *details, OVModelKin
             M(@"mlx-community/whisper-large-v3-turbo-asr-fp16", @"Whisper Large v3 Turbo · MLX",
               @"Speech recognition for sample transcripts and clarity checks, in full 16-bit quality (~1.9 GB of RAM). Runs only while needed.",
               OVModelASR, 1.62, YES),
+            M(@"mlx-community/VoxCPM2-bf16", @"VoxCPM2 · Apple MLX",
+              @"A second speech engine: invents a voice from a description, follows instructions such as “whispering, slowly”, 48 kHz. 30 languages, without Ukrainian. About 7 GB of RAM; for training a voice too.",
+              OVModelVox, 4.96, GB() >= 15.5),
+            M(@"mlx-community/VoxCPM2-8bit", @"VoxCPM2 · 8-bit",
+              @"The same model in a smaller form for Macs with 8 GB: about 5 GB of RAM, almost the same sound.",
+              OVModelVox, 3.23, GB() < 15.5),
         ] mutableCopy];
         OVModel *tok = M(kAudioTokenizerRepo, @"Higgs Audio v2 tokenizer", @"", OVModelTTS, 0.8, NO);
         tok.hidden = YES;
@@ -132,9 +181,34 @@ static OVModel *M(NSString *repo, NSString *title, NSString *details, OVModelKin
             m.approxBytes = [c[@"bytes"] longLongValue];
             [list addObject:m];
         }
+        [self addCatalog:list];
         _all = list;
     }
     return self;
+}
+
+/// The built-in OmniVoice and VoxCPM2 entries learn their languages from the catalog; family "more" comes from it.
+- (void)addCatalog:(NSMutableArray<OVModel *> *)list {
+    for (NSDictionary *c in [OVCatalog entries]) {
+        NSString *family = c[@"family"], *identifier = c[@"id"], *repo = c[@"mac"][@"repo"];
+        if (![family isEqualToString:@"more"]) {
+            OVModelKind kind = [family isEqualToString:@"voxcpm2"] ? OVModelVox : OVModelTTS;
+            for (OVModel *m in list)
+                if (m.kind == kind && !m.custom && !m.hidden) { m.catalogId = identifier; m.languages = c[@"languages"] ?: @[]; }
+            continue;
+        }
+        OVModel *m = M(repo, c[@"title"], c[@"strong"] ?: @"", OVModelMore, [c[@"mac"][@"gb"] doubleValue], NO);
+        m.catalogId = identifier;
+        m.languages = c[@"languages"] ?: @[];
+        m.needs = c[@"needs"] ?: @[];
+        [list addObject:m];
+        for (NSString *need in m.needs) {
+            if ([[list valueForKey:@"repo"] containsObject:need]) continue;
+            OVModel *n = M(need, need, @"", OVModelMore, 0, NO);
+            n.hidden = YES;
+            [list addObject:n];
+        }
+    }
 }
 
 - (NSString *)customFile { return [[OVPaths support] stringByAppendingPathComponent:@"custom-models.plist"]; }
@@ -176,22 +250,71 @@ static OVModel *M(NSString *repo, NSString *title, NSString *details, OVModelKin
 }
 - (OVModel *)ttsModel { return [self selectedOfKind:OVModelTTS key:@"ttsModel"]; }
 - (OVModel *)asrModel { return [self selectedOfKind:OVModelASR key:@"asrModel"]; }
-- (OVModel *)loraSelection {
-    OVModel *m = [self modelForRepo:[NSUserDefaults.standardUserDefaults stringForKey:@"loraModel"] ?: @""];
-    return m.kind == OVModelLoRA ? m : nil;
+- (OVModel *)voxModel { return [self selectedOfKind:OVModelVox key:@"voxModel"]; }
+- (OVModel *)modelForCatalogId:(NSString *)identifier {
+    OVModel *first = nil;
+    for (OVModel *m in self.all) {
+        if (![m.catalogId isEqualToString:identifier]) continue;
+        if (m.installed) return m;
+        if (!first || m.recommended) first = m;
+    }
+    return first;
+}
+- (OVModel *)moreSelection {
+    NSString *identifier = [NSUserDefaults.standardUserDefaults stringForKey:@"moreModel"];
+    for (OVModel *m in [self modelsOfKind:OVModelMore]) if ([m.catalogId isEqualToString:identifier]) return m;
+    return nil;
+}
+- (OVModel *)moreModel {
+    OVModel *m = self.moreSelection;
+    if (m.installed) return m;
+    if (m.downloading || m.missingVolume) return nil;
+    for (OVModel *x in [self modelsOfKind:OVModelMore]) if (x.installed) return x;
+    return nil;
+}
+- (NSDictionary *)moreSpec {
+    OVModel *m = self.moreModel;
+    return m ? @{@"path": m.localPath, @"id": m.catalogId} : nil;
+}
+- (void)fillMoreRequest:(NSMutableDictionary *)request {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    for (NSString *k in @[@"asr_path", @"improve", @"vox", @"vox_model", @"design"]) [request removeObjectForKey:k];
+    double speed = [request[@"params"][@"speed"] doubleValue];
+    if (speed <= 0) speed = [d doubleForKey:@"speed"] > 0 ? [d doubleForKey:@"speed"] : 1;
+    id emotion = [d objectForKey:@"moreEmotion"];
+    request[@"engine"] = @"more";
+    if (self.moreSpec) request[@"model"] = self.moreSpec;
+    request[@"params"] = @{@"speed": @(speed)};
+    request[@"more"] = @{@"emotion": @(MIN(1, MAX(0, emotion ? [emotion doubleValue] : 0.5)))};
+}
+- (OVModel *)voxLoRA { OVModel *m = [self loraSelectionOfKind:OVModelVoxLoRA]; return m.installed ? m : nil; }
+static NSString *LoRAKey(OVModelKind kind) { return kind == OVModelVoxLoRA ? @"voxLoraModel" : @"loraModel"; }
+- (OVModel *)loraSelectionOfKind:(OVModelKind)kind {
+    OVModel *m = [self modelForRepo:[NSUserDefaults.standardUserDefaults stringForKey:LoRAKey(kind)] ?: @""];
+    return m.kind == kind ? m : nil;
+}
+- (OVModel *)loraSelection { return [self loraSelectionOfKind:OVModelLoRA]; }
+- (void)clearLoRAOfKind:(OVModelKind)kind {
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:LoRAKey(kind)];
+    [self changed];
 }
 - (OVModel *)loraModel { OVModel *m = self.loraSelection; return m.installed ? m : nil; }
 
 - (void)select:(OVModel *)m {
-    if (m.kind == OVModelLoRA) { [self selectLoRA:m]; return; }
-    [NSUserDefaults.standardUserDefaults setObject:m.repo forKey:m.kind == OVModelTTS ? @"ttsModel" : @"asrModel"];
+    if (m.kind == OVModelLoRA || m.kind == OVModelVoxLoRA) { [self selectLoRA:m]; return; }
+    if (m.kind == OVModelMore) {
+        [NSUserDefaults.standardUserDefaults setObject:m.catalogId forKey:@"moreModel"];
+        [self changed];
+        return;
+    }
+    [NSUserDefaults.standardUserDefaults setObject:m.repo forKey:m.kind == OVModelTTS ? @"ttsModel" : m.kind == OVModelVox ? @"voxModel" : @"asrModel"];
     [self changed];
 }
 
 - (void)selectLoRA:(OVModel *)m {
     if (m) {
         if (m.catalog) [self adopt:m];
-        [NSUserDefaults.standardUserDefaults setObject:m.repo forKey:@"loraModel"];
+        [NSUserDefaults.standardUserDefaults setObject:m.repo forKey:LoRAKey(m.kind)];
         if (!m.installed && !m.downloading) [self download:m]; // auto-fetch the adapter
     } else {
         [NSUserDefaults.standardUserDefaults removeObjectForKey:@"loraModel"];
@@ -201,18 +324,52 @@ static OVModel *M(NSString *repo, NSString *title, NSString *details, OVModelKin
 
 #pragma mark - Detection (HF cache layout)
 
+/// Where `repo` is downloaded: the folder asked for, else the current one.
 - (NSString *)repoDir:(NSString *)repo {
-    return [[OVModels hubCache] stringByAppendingPathComponent:
-            [@"models--" stringByAppendingString:[repo stringByReplacingOccurrencesOfString:@"/" withString:@"--"]]];
+    NSString *folder = [self modelForRepo:repo].downloadFolder ?: [OVModels hubCache];
+    return [folder stringByAppendingPathComponent:RepoFolderName(repo)];
 }
 
 - (NSString *)legacyDir:(NSString *)repo {
     return [[OVPaths models] stringByAppendingPathComponent:[repo stringByReplacingOccurrencesOfString:@"/" withString:@"__"]];
 }
 
+/// A VoxCPM2 checkpoint in the MLX form (the original one needs PyTorch to be read).
+static BOOL IsVoxConfig(NSString *path) {
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    NSDictionary *c = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if (![c isKindOfClass:NSDictionary.class]) return NO;
+    return [c[@"model_type"] isEqual:@"voxcpm2"] || [c[@"architecture"] isEqual:@"voxcpm2"];
+}
+
+/// Voices taught on the Training page: <data>/training/<name>/step-N, newest first.
+- (void)listTrained {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray *list = [[self.all filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"trained == NO"]] mutableCopy];
+    NSUInteger before = self.all.count;
+    NSMutableArray *found = [NSMutableArray array];
+    NSString *root = [OVPaths voxTraining];
+    for (NSString *name in [[fm contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
+        NSString *dir = [root stringByAppendingPathComponent:name];
+        NSArray *steps = [[fm contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+        for (NSString *step in steps.reverseObjectEnumerator) {
+            NSString *path = [dir stringByAppendingPathComponent:step];
+            if (![step hasPrefix:@"step-"] || ![self folderLooksComplete:path kind:OVModelVoxLoRA]) continue;
+            OVModel *m = [self modelForRepo:path] ?: M(path, [NSString stringWithFormat:@"%@ · %ld", name, (long)[step substringFromIndex:5].integerValue],
+                                                       @"Trained on this Mac", OVModelVoxLoRA, 0, NO);
+            m.trained = YES;
+            [list removeObject:m];   // a folder the user added by hand before
+            [found addObject:m];
+        }
+    }
+    if (found.count || list.count != before) self.all = [list arrayByAddingObjectsFromArray:found];
+}
+
 - (BOOL)folderLooksComplete:(NSString *)dir kind:(OVModelKind)kind {
     NSFileManager *fm = NSFileManager.defaultManager;
     // fileExistsAtPath follows symlinks: dangling HF-cache links count as missing
+    if (kind == OVModelVoxLoRA)
+        return [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"lora_weights.safetensors"]];
     if (kind == OVModelLoRA)
         return [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"adapter_config.json"]] &&
                [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"adapter_model.safetensors"]];
@@ -222,6 +379,9 @@ static OVModel *M(NSString *repo, NSString *title, NSString *details, OVModelKin
         if (([f hasSuffix:@".safetensors"] || [f isEqualToString:@"pytorch_model.bin"]) &&
             [fm fileExistsAtPath:[dir stringByAppendingPathComponent:f]]) weights = YES;
     if (!weights) return NO;
+    BOOL vox = IsVoxConfig([dir stringByAppendingPathComponent:@"config.json"]);
+    if (kind == OVModelVox) return vox && [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"tokenizer.json"]];
+    if (kind == OVModelTTS && vox) return NO;   // OmniVoice cannot load it
     if (kind == OVModelTTS && ![dir containsString:@"higgs-audio"]) {
         if (![fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"tokenizer.json"]]) return NO;
         NSString *at = [dir stringByAppendingPathComponent:@"audio_tokenizer"];
@@ -233,25 +393,37 @@ static OVModel *M(NSString *repo, NSString *title, NSString *details, OVModelKin
 }
 
 - (NSString *)snapshotFor:(OVModel *)m {
-    NSFileManager *fm = NSFileManager.defaultManager;
     if ([m.repo hasPrefix:@"/"]) // local folder (e.g. a LoRA trained by the user)
         return [self folderLooksComplete:m.repo kind:m.kind] ? m.repo : nil;
-    NSString *root = [self repoDir:m.repo];
-    NSString *snaps = [root stringByAppendingPathComponent:@"snapshots"];
-    NSString *ref = [[NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"refs/main"]
-                                               encoding:NSUTF8StringEncoding error:nil]
-                     stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSMutableArray *order = [NSMutableArray array];
-    if (ref.length) [order addObject:ref];
-    [order addObjectsFromArray:[fm contentsOfDirectoryAtPath:snaps error:nil] ?: @[]];
-    for (NSString *snap in order) {
-        NSString *dir = [snaps stringByAppendingPathComponent:snap];
-        if ([self folderLooksComplete:dir kind:m.kind]) return dir;
+    for (NSString *need in m.needs) if (![self modelForRepo:need].installed) return nil;
+    BOOL dependency = m.hidden && m.kind == OVModelMore;   // a "needs" repository: weights are enough
+    return [OVModels snapshotOfRepo:m.repo inFolders:[OVModels searchFolders] complete:^BOOL(NSString *dir) {
+        return dependency ? [self hasSafetensors:dir] : [self folderLooksComplete:dir kind:m.kind];
+    }];
+}
+
+- (BOOL)hasSafetensors:(NSString *)dir {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *f in [fm contentsOfDirectoryAtPath:dir error:nil])
+        if ([f hasSuffix:@".safetensors"] && [fm fileExistsAtPath:[dir stringByAppendingPathComponent:f]]) return YES;
+    return NO;
+}
+
+/// Remembers where each model was found, to say which disk it is on when that disk is away.
+- (void)noteLocations {
+    NSDictionary *old = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"modelLocations"] ?: @{};
+    NSMutableDictionary *now = [old mutableCopy];
+    for (OVModel *m in self.all) {
+        if (m.hidden || [m.repo hasPrefix:@"/"]) continue;
+        m.missingVolume = nil;
+        if (m.installed) now[m.repo] = m.localPath.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+        else if (!m.downloading) m.missingVolume = [OVModels disconnectedVolumeForRepo:m.repo locations:old volumesRoot:@"/Volumes"];
     }
-    return nil;
+    if (![now isEqualToDictionary:old]) [NSUserDefaults.standardUserDefaults setObject:now forKey:@"modelLocations"];
 }
 
 - (void)rescan {
+    [self listTrained];
     // the audio tokenizer first: other TTS folders depend on it
     NSArray *ordered = [self.all sortedArrayUsingComparator:^NSComparisonResult(OVModel *a, OVModel *b) {
         return [@(!a.hidden) compare:@(!b.hidden)];
@@ -260,6 +432,7 @@ static OVModel *M(NSString *repo, NSString *title, NSString *details, OVModelKin
         if (m.downloading) continue;
         m.localPath = [self snapshotFor:m];
     }
+    [self noteLocations];
     // models downloaded by earlier versions into our own folder → move into the HF cache (no re-download)
     NSFileManager *fm = NSFileManager.defaultManager;
     BOOL migrate = ![NSUserDefaults.standardUserDefaults boolForKey:@"disableLegacyMigration"];
@@ -306,6 +479,7 @@ static NSString *PercentPath(NSString *p) {
     for (NSDictionary *f in tree) {
         if (![f[@"type"] isEqualToString:@"file"]) continue;
         NSString *p = f[@"path"], *lower = [f[@"path"] lowercaseString], *ext = lower.pathExtension, *name = lower.lastPathComponent;
+        if (kind == OVModelMore && [ext isEqualToString:@"txt"]) { [files addObject:f]; continue; }   // vocabularies
         if ([@[@"md", @"msgpack", @"h5", @"onnx", @"ot", @"tflite", @"gguf", @"mlmodel", @"png", @"jpg", @"jpeg", @"gif", @"wav", @"mp3", @"ogg", @"flac", @"m4a",
                @"pkl", @"gitattributes", @"bak", @"orig_bak", @"txt"] containsObject:ext] && ![name isEqualToString:@"merges.txt"]) continue;
         if ([name isEqualToString:@"optimizer.bin"] || [name isEqualToString:@"scheduler.bin"] || [name hasPrefix:@"random_states"]) continue;
@@ -319,8 +493,23 @@ static NSString *PercentPath(NSString *p) {
     return files;
 }
 
+- (void)download:(OVModel *)m toFolder:(NSString *)folder {
+    if (m.downloading) return;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSArray *known = [d arrayForKey:@"modelFolders"] ?: @[];
+    if (![known containsObject:folder]) [d setObject:[known arrayByAddingObject:folder] forKey:@"modelFolders"];
+    m.downloadFolder = folder;
+    [self download:m];
+}
+
 - (void)download:(OVModel *)m {
     if (m.downloading || [m.repo hasPrefix:@"/"]) return;
+    for (NSString *need in m.needs) {
+        OVModel *n = [self modelForRepo:need];
+        if (!n || n.installed || n.downloading) continue;
+        n.downloadFolder = m.downloadFolder;
+        [self download:n];
+    }
     if (m.catalog) [self adopt:m];
     m.downloading = YES;
     m.error = nil;
@@ -329,14 +518,17 @@ static NSString *PercentPath(NSString *p) {
     m.total = m.approxBytes;
     m.downloadStatus = L(@"Getting the file list…");
     [self.cancelled removeObject:m.repo];
+    [NSNotificationCenter.defaultCenter postNotificationName:OVModelDownloadNotification object:m.hidden ? nil : m.title userInfo:@{@"repo": m.repo, @"event": @"start"}];
     [self changed];
     if (![OVModels endpointIsSecure:[self endpoint]]) {
         [self finish:m error:L(@"The Hugging Face address in the settings is not https, so nothing was downloaded. Fix it on the Models page.")];
         return;
     }
-    NSString *gone = [OVModels hubCacheWarning];
+    NSString *away = m.downloadFolder ? [OVModels disconnectedVolumeForFolder:m.downloadFolder volumesRoot:@"/Volumes"] : nil;
+    NSString *gone = away ? [NSString stringWithFormat:L(@"The model is on disk %@, which isn’t connected"), away]
+                          : m.downloadFolder ? nil : [OVModels hubCacheWarning];
     if (gone) { [self finish:m error:gone]; return; }
-    [[OVRuntime shared] log:[NSString stringWithFormat:L(@"Downloading %@ to the Hugging Face cache: %@"), m.repo, [OVModels hubCache]]];
+    [[OVRuntime shared] log:[NSString stringWithFormat:L(@"Downloading %@ to the Hugging Face cache: %@"), m.repo, m.downloadFolder ?: [OVModels hubCache]]];
 
     NSString *rev = [NSString stringWithFormat:@"%@/api/models/%@/revision/main", [self endpoint], m.repo];
     OVFetchJSON([NSURL URLWithString:rev], [self headers], ^(id info, NSError *err) {
@@ -447,6 +639,8 @@ static NSString *PercentPath(NSString *p) {
                            : wasCancelled ? [NSString stringWithFormat:L(@"Download stopped: %@"), m.repo]
                                           : [NSString stringWithFormat:L(@"✔ Model is in the Hugging Face cache: %@"), m.repo]];
     [self rescan];
+    [NSNotificationCenter.defaultCenter postNotificationName:OVModelDownloadNotification object:m.hidden ? nil : m.title userInfo:
+        @{@"repo": m.repo, @"event": wasCancelled ? @"cancelled" : error ? @"failed" : @"done", @"error": error ?: @""}];
     if (m.kind == OVModelASR) [self flushASRWaiters:error ?: (wasCancelled ? L(@"Whisper download stopped") : nil)];
 }
 
@@ -457,7 +651,15 @@ static NSString *PercentPath(NSString *p) {
 
 - (BOOL)remove:(OVModel *)m error:(NSError **)error {
     if ([m.repo hasPrefix:@"/"]) return NO;
-    BOOL ok = [NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:[self repoDir:m.repo]] resultingItemURL:nil error:error];
+    // the copy that is in use: <folder>/models--x/snapshots/<sha>
+    NSString *root = m.localPath ? m.localPath.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent : [self repoDir:m.repo];
+    BOOL ok = [NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:root] resultingItemURL:nil error:error];
+    if (ok) {
+        NSMutableDictionary *at = [[NSUserDefaults.standardUserDefaults dictionaryForKey:@"modelLocations"] ?: @{} mutableCopy];
+        [at removeObjectForKey:m.repo];
+        [NSUserDefaults.standardUserDefaults setObject:at forKey:@"modelLocations"];
+        m.downloadFolder = nil;
+    }
     [self rescan];
     return ok;
 }
@@ -478,6 +680,8 @@ static NSString *PercentPath(NSString *p) {
         BOOL dir = NO;
         if (![NSFileManager.defaultManager fileExistsAtPath:repo isDirectory:&dir] || !dir) return nil;
         if ([NSFileManager.defaultManager fileExistsAtPath:[repo stringByAppendingPathComponent:@"adapter_config.json"]]) kind = OVModelLoRA;
+        else if ([NSFileManager.defaultManager fileExistsAtPath:[repo stringByAppendingPathComponent:@"lora_weights.safetensors"]]) kind = OVModelVoxLoRA;
+        else if (IsVoxConfig([repo stringByAppendingPathComponent:@"config.json"])) kind = OVModelVox;
     } else {
         for (NSString *prefix in @[@"https://huggingface.co/", @"http://huggingface.co/", @"huggingface.co/"])
             if ([repo hasPrefix:prefix]) repo = [repo substringFromIndex:prefix.length];
@@ -571,12 +775,14 @@ static BOOL ValidRepoPart(NSString *p) {
                 completion(nil, L(@".bin adapters aren’t supported — the repository needs adapter_model.safetensors."));
                 return;
             }
-            if (![files containsObject:@"adapter_config.json"] || ![files containsObject:@"adapter_model.safetensors"]) {
+            BOOL vox = [files containsObject:@"lora_weights.safetensors"];
+            if (!vox && (![files containsObject:@"adapter_config.json"] || ![files containsObject:@"adapter_model.safetensors"])) {
                 completion(nil, L(@"This repository has no LoRA adapter files (adapter_config.json). Pick a repository made with PEFT."));
                 return;
             }
-            OVModel *m = [self addCustomRepo:repo kind:OVModelLoRA];
-            if (m && m.kind != OVModelLoRA) m = nil;
+            OVModelKind kind = vox ? OVModelVoxLoRA : OVModelLoRA;
+            OVModel *m = [self addCustomRepo:repo kind:kind];
+            if (m && m.kind != kind) m = nil;
             completion(m, m ? nil : L(@"This repository is already in the list as a different kind of model."));
         });
     });
@@ -584,7 +790,7 @@ static BOOL ValidRepoPart(NSString *p) {
 
 - (void)removeCustom:(OVModel *)m {
     if (!m.custom || m.downloading) return;
-    if (self.loraSelection == m) [NSUserDefaults.standardUserDefaults removeObjectForKey:@"loraModel"];
+    if ([self loraSelectionOfKind:m.kind] == m) [NSUserDefaults.standardUserDefaults removeObjectForKey:LoRAKey(m.kind)];
     NSMutableArray *a = [self.all mutableCopy];
     [a removeObject:m];
     self.all = a;

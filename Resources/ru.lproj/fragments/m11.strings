@@ -1,0 +1,3 @@
+/* M11: the measured memory of VoxCPM2 */
+"A second speech engine: invents a voice from a description, follows instructions such as “whispering, slowly”, 48 kHz. 30 languages, without Ukrainian. About 7 GB of RAM; for training a voice too." = "Второй движок озвучки: придумывает голос по описанию, слушается указаний вроде «шёпотом, медленно», 48 кГц. 30 языков, без украинского. Около 7 ГБ памяти; нужна и для обучения голоса.";
+"The same model in a smaller form for Macs with 8 GB: about 5 GB of RAM, almost the same sound." = "Та же модель в уменьшенном виде для Mac с 8 ГБ: около 5 ГБ памяти, звук почти такой же.";

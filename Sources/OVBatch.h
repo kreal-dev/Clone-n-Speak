@@ -29,6 +29,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)recordHistoryPath:(NSString *)path text:(NSString *)text voiceId:(nullable NSString *)voiceId result:(NSDictionary *)result;
 /// A new synthesizer for one job.
 - (id<OVBatchSynth>)makeSynth;
+@optional
+/// The effects chain of the Speech page (only the effects that are on), for a batch without a preset.
+- (NSArray<NSDictionary *> *)currentChain;
+/// The engine chosen on the Speech page ("omnivoice" | "voxcpm2"). A batch asks once, when it starts, and keeps the answer:
+/// changing the engine on the page must not change it for the files that are left.
+- (NSString *)engine;
+/// May turn an OmniVoice request into one for `engine`.
+- (void)adaptRequest:(NSMutableDictionary *)request voiceId:(nullable NSString *)voiceId engine:(NSString *)engine;
 @end
 
 /// Registers the "batch" kind (Compute lane, retryable) on the shared manager with the app environment.
@@ -39,7 +47,7 @@ void OVBatchRegister(void);
 void OVBatchRegisterOn(OVJobs *jobs, id<OVBatchEnvironment> env);
 
 /// Request: {"items":[{"index","text","name"}], "voice": id|null, "language": "auto"|code, "style": {…}, "preset": id|null,
-///  "format": "wav"|… (absent: the caller picks; the runner defaults to wav), "quality": n (-1 = default), "chain": […] (only with a preset), "outDir": path, "skipExisting": false}.
+///  "format": "wav"|… (absent: the caller picks; the runner defaults to wav), "quality": n (-1 = default), "chain": […] (the preset's; without a preset the Speech page's), "outDir": path, "skipExisting": false}.
 /// JSON-safe. `name` is the file name from batch_plan; its extension is replaced by the chosen format's.
 NSDictionary *OVBatchRequest(NSArray<NSDictionary *> *items, OVVoice *_Nullable v, NSString *language,
                              OVPreset *_Nullable preset, NSString *outDir);

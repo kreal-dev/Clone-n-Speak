@@ -90,7 +90,7 @@ async function remove(m) {
 
 export function voiceModelsCard() {
   const list = div('list'), status = p('small', ''), results = div('list'), searchStatus = p('muted small', '');
-  const searchField = h('input.grow', { type: 'text', placeholder: L('Search voice models, for example “rvc”'), 'aria-label': L('Search voice models') });
+  const searchField = h('input.grow', { type: 'text', 'data-search': true, placeholder: L('Search voice models, for example “rvc”'), 'aria-label': L('Search voice models') });
   const linkField = h('input.grow', { type: 'text', placeholder: L('https://huggingface.co/…/model.pth'), 'aria-label': L('Link to a voice model') });
   const choose = async () => { const f = await pick({ types: TYPES, multiple: true }); if (f.length) importFiles(f); };
 

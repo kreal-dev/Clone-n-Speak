@@ -1,5 +1,5 @@
 // Realtime: live voice conversion through the microphone (OVRealtimePage.m). The audio runs in the app, not in the page.
-import { L, S, act, badge, bar, btn, card, div, field, fill, h, head, on, p, seg, select, set, slider, toggle } from '../core.js';
+import { L, S, act, badge, bar, btn, card, confirm, div, field, fill, h, head, on, p, seg, select, set, slider, toggle } from '../core.js';
 import { engineGate } from '../gate.js';
 
 const PRESETS = [{ block_s: 0.15, extra_s: 0.10, crossfade_s: 0.03 }, { block_s: 0.20, extra_s: 0.15, crossfade_s: 0.05 }, { block_s: 0.30, extra_s: 0.25, crossfade_s: 0.05 }];
@@ -30,10 +30,12 @@ export function page() {
     const i = input(), o = output(), same = i && o && String(i.id) === String(o.id);
     fill(notes, p('muted small', L('Use headphones — speakers will feed back into the microphone')),
       [i, o].some(d => /bluetooth|hands-free/i.test(d?.name || '')) && p('warn small', L('Bluetooth adds 100–200 ms. A wired headset keeps the delay low.')));
-    if (same) { if (monitor) live({ monitor: false }); monitor = false; monitorSwitch.set(false); }
-    monitorSwitch.disabled = !ready || same;
-    monitorNote.textContent = same ? L('Monitoring is off while the input and the output are the same device: it would feed back.') : '';
-    monitorNote.style.display = same ? '' : 'none';
+    const why = o?.speakers === 'builtin' ? L('Monitoring is off while the output is the built-in speakers: it would feed back into the microphone.')
+      : same ? L('Monitoring is off while the input and the output are the same device: it would feed back.') : '';
+    if (why) { if (monitor) live({ monitor: false }); monitor = false; monitorSwitch.set(false); }
+    monitorSwitch.disabled = !ready || !!why;
+    monitorNote.textContent = why;
+    monitorNote.style.display = why ? '' : 'none';
   }
   for (const box of [inBox, outBox]) fill(box, select([['', L('Loading…')]], '', () => {}, { disabled: true, style: 'width: 100%' }));
   async function loadDevices() {
@@ -93,9 +95,13 @@ export function page() {
     const i = input(), o = output(), m = S.rvc.find(x => x.id === cfg.model) || S.rvc[0];
     problem = !i || !o ? L('Choose an input and an output device first.') : !m ? L('Choose a voice model first.') : '';
     if (problem) return update();
+    if (o.speakers && !cfg.speakerOK) {   // asked once
+      if (!await confirm(L('Use headphones'), L('The output is the built-in speakers. Your converted voice will play into the microphone and can howl. Headphones are strongly recommended.'), L('Start anyway'))) return;
+      save({ speakerOK: true });
+    }
     last = null;
     update();
-    const { preset, model, input: _i, output: _o, vad_on, vad_sensitivity, ...values } = cfg;
+    const { speakerOK, preset, model, input: _i, output: _o, vad_on, vad_sensitivity, ...values } = cfg;
     await act('realtime.start', { ...values, model: m.id, input: i.id, output: o.id, monitor, vad: { on: vad_on, sensitivity: vad_sensitivity } });
   }, 'cta big');
   const badgeBox = h('span'), status = p('muted small', ''), error = p('err small', ''), big = div('num', '—'), detail = p('muted small', ''), counters = p('muted small', '');

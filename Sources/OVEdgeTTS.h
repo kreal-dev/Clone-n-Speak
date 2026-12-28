@@ -8,7 +8,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// when "Then change the voice" is on), so leaving the page does not stop it, and finished takes are written to the
 /// Speech history by the runs themselves.
 @interface OVEdgeTTS : NSObject
-/// The "Engine" block: OmniVoice (on this Mac) | Edge TTS (online).
+/// The "Engine" block: OmniVoice | VoxCPM2 (both on this Mac) | Edge TTS (online) | More (with the choice of the model,
+/// offered once a model of the catalog's family "more" is downloaded).
 @property (readonly) NSView *engineBlock;
 /// The Edge controls; hidden while OmniVoice is chosen.
 @property (readonly) NSView *view;

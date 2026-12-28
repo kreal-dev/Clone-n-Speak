@@ -8,10 +8,11 @@
 #pragma mark - Shared helpers
 
 static NSString *JobKindName(NSString *kind) {
-    if ([kind isEqualToString:OVJobKindSynth] || [kind isEqualToString:@"clone"]) return L(@"Speech");
+    if ([kind isEqualToString:OVJobKindSynth] || [kind isEqualToString:@"clone"] || [kind isEqualToString:@"design"]) return L(@"Speech");
     if ([kind isEqualToString:OVJobKindBatch]) return L(@"Batch");
     if ([kind isEqualToString:OVJobKindConvert]) return L(@"Convert");
-    if ([kind isEqualToString:OVJobKindTrain]) return L(@"Training");
+    if ([kind isEqualToString:OVJobKindTrain] || [kind isEqualToString:@"voxtrain"]) return L(@"Training");
+    if ([kind isEqualToString:@"subtitles"]) return L(@"Subtitles");
     if ([kind isEqualToString:OVJobKindSeparate]) return L(@"Separation");
     if ([kind isEqualToString:OVJobKindInstall]) return L(@"Install");
     if ([kind isEqualToString:OVJobKindDownload]) return L(@"Download");
@@ -20,10 +21,11 @@ static NSString *JobKindName(NSString *kind) {
 }
 
 static NSString *JobKindSymbol(NSString *kind) {
-    if ([kind isEqualToString:OVJobKindSynth] || [kind isEqualToString:@"clone"]) return @"waveform";
+    if ([kind isEqualToString:OVJobKindSynth] || [kind isEqualToString:@"clone"] || [kind isEqualToString:@"design"]) return @"waveform";
     if ([kind isEqualToString:OVJobKindBatch]) return @"list.bullet.rectangle";
     if ([kind isEqualToString:OVJobKindConvert]) return @"arrow.triangle.2.circlepath";
-    if ([kind isEqualToString:OVJobKindTrain]) return @"graduationcap";
+    if ([kind isEqualToString:OVJobKindTrain] || [kind isEqualToString:@"voxtrain"]) return @"graduationcap";
+    if ([kind isEqualToString:@"subtitles"]) return @"captions.bubble";
     if ([kind isEqualToString:OVJobKindSeparate]) return @"waveform.path.ecg";
     if ([kind isEqualToString:OVJobKindInstall]) return @"shippingbox";
     if ([kind isEqualToString:OVJobKindDownload]) return @"arrow.down.circle";

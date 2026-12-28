@@ -296,7 +296,7 @@ static NSColor *RegionColor(NSString *kind, BOOL *hatch) {
 }
 
 - (void)updateTrackingAreas {
-    for (NSTrackingArea *a in self.trackingAreas) [self removeTrackingArea:a];
+    for (NSTrackingArea *a in self.trackingAreas) if (a.owner == self) [self removeTrackingArea:a];   // the others are the system’s: tooltips live there
     [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:self.bounds
         options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil]];
     [super updateTrackingAreas];

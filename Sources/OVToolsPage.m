@@ -15,6 +15,7 @@
 #import "OVWorker.h"
 #import "OVPaths.h"
 #import "OVToolsModel.h"
+#import "OVYouTubeSheet.h"
 #import <AVFoundation/AVFoundation.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
@@ -109,8 +110,9 @@ static NSString *const kKeyRatio = @"OVToolsFormantRatio", *const kKeySemis = @"
                                          onFiles:^(NSArray<NSURL *> *urls) { if (urls.firstObject) [w loadInput:urls.firstObject.path]; }];
     NSButton *choose = OVGhostButton(L(@"Choose file…"), @"folder", self, @selector(chooseFile:));
     NSButton *fromVideo = OVGhostButton(L(@"Import audio from video…"), @"film", self, @selector(importFromVideo:));
+    NSButton *fromYouTube = OVGhostButton(L(@"From YouTube…"), @"arrow.down.circle", self, @selector(fromYouTube:));
     OVFlowRow *buttons = [OVFlowRow new];
-    [buttons setItems:@[choose, fromVideo]];
+    [buttons setItems:@[choose, fromVideo, fromYouTube]];
     self.summaryLabel = OVWrapLabel(@"", 13, OVColor(OVRoleMuted));
     self.warningLabel = OVWrapLabel(@"", 13, OVColor(OVRoleWarn));
     self.warningLabel.hidden = YES;
@@ -367,6 +369,13 @@ static NSString *const kKeyRatio = @"OVToolsFormantRatio", *const kKeySemis = @"
     __weak typeof(self) w = self;
     [p beginSheetModalForWindow:self.view.window completionHandler:^(NSModalResponse r) {
         if (r == NSModalResponseOK && p.URL) [w loadInput:p.URL.path];
+    }];
+}
+
+- (void)fromYouTube:(id)sender {
+    __weak typeof(self) w = self;
+    [OVYouTubeSheet presentOnWindow:self.view.window destinationDirectory:[OVToolsPage newSubfolder:@"youtube"] completion:^(NSURL *file) {
+        if (file.path.length) [w loadInput:file.path];
     }];
 }
 

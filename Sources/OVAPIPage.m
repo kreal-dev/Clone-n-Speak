@@ -3,6 +3,7 @@
 #import "OVDesign.h"
 #import "OVAPI.h"
 #import "OVBridge.h"
+#import "OVCLI.h"
 #import "OVNetwork.h"
 #import <CoreImage/CoreImage.h>
 #import "OVJobs.h"
@@ -17,8 +18,10 @@ static NSStackView *Column(NSArray<NSView *> *rows, CGFloat gap) {
 @interface OVAPIPage ()
 @property OVSwitch *enableSwitch;
 @property NSStackView *badgeHolder;
-@property NSTextField *addressLabel, *portField, *portError, *keyLabel, *snippetLabel, *emptyJobs;
-@property NSButton *showButton;
+@property NSTextField *addressLabel, *portField, *portError, *keyLabel, *snippetLabel, *curlLabel, *pythonLabel, *emptyJobs, *cliStatus, *cliPathHint, *cliPathLine;
+@property NSButton *showButton, *cliButton;
+@property NSView *cliPathBlock;
+@property NSString *cliError;
 @property NSStackView *jobRows;
 @property BOOL keyShown;
 @property NSStackView *bridgeBadgeHolder, *bridgeAddressBlock, *deviceRows;
@@ -104,8 +107,92 @@ static NSStackView *Column(NSArray<NSView *> *rows, CGFloat gap) {
     NSButton *copy = [self small:L(@"Copy") symbol:@"doc.on.doc" action:@selector(copySnippet:)];
     return OVStepCardWithAccessory(0, @"terminal", L(@"Quick start"), copy,
                                    Column(@[OVWrapLabel(L(@"Speak a sentence, wait for it, then download the audio."), 13, OVColor(OVRoleMuted)),
-                                            [self boxed:self.snippetLabel]], 12));
+                                            [self boxed:self.snippetLabel],
+                                            OVWrapLabel(L(@"Also: \"voice\" (an id from /v1/voices), \"mood\", \"speed\", \"format\": wav, m4a or flac. With \"engine\": \"voxcpm2\" add \"instruction\": \"whispering, slowly\" or \"mode\": \"ultimate\"."), 13, OVColor(OVRoleMuted))], 12));
 }
+
+/// Each example is shown whole, with its own Copy button under it.
+- (NSView *)example:(NSTextField *)label name:(NSString *)name action:(SEL)action spoken:(NSString *)spoken {
+    label.accessibilityLabel = name;
+    NSButton *copy = [self small:L(@"Copy") symbol:@"doc.on.doc" action:action];
+    copy.accessibilityLabel = spoken;
+    NSStackView *bar = OVHStack(@[OVLabel(name, 13, NSFontWeightSemibold, nil), OVSpacer(), copy], 8);
+    bar.alignment = NSLayoutAttributeCenterY;
+    return Column(@[bar, [self boxed:label]], 6);
+}
+
+- (NSView *)openAICard {
+    self.curlLabel = [self mono:@"" size:12];
+    self.pythonLabel = [self mono:@"" size:12];
+    NSTextField *hint = OVWrapLabel(L(@"Programs made for OpenAI speech work here too: change their base address and use your API key. The answer is the audio itself."), 13, OVColor(OVRoleMuted));
+    NSTextField *more = OVWrapLabel(L(@"\"voice\" is the name of one of your voices. \"response_format\": wav, flac or m4a. Also \"speed\" and, with VoxCPM2, \"instructions\"."), 13, OVColor(OVRoleMuted));
+    return OVStepCard(0, @"arrow.left.arrow.right", L(@"OpenAI clients"), nil,
+                      Column(@[hint,
+                               [self example:self.curlLabel name:@"curl" action:@selector(copyCurl:) spoken:L(@"Copy the curl example")],
+                               [self example:self.pythonLabel name:@"Python" action:@selector(copyPython:) spoken:L(@"Copy the Python example")],
+                               more], 12));
+}
+
+#pragma mark - The cns command
+
+static NSString *CLISource(void) { return [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"cns"]; }
+static NSString *UserHome(void) { return NSProcessInfo.processInfo.environment[@"HOME"] ?: NSHomeDirectory(); }
+static NSString *UserShell(void) { return NSProcessInfo.processInfo.environment[@"SHELL"] ?: @"/bin/zsh"; }
+
+- (NSView *)cliCard {
+    NSTextField *hint = OVWrapLabel(L(@"Speak from Terminal, Shortcuts and scripts with the cns command. It asks for your API key, or reads it from CNS_KEY."), 13, OVColor(OVRoleMuted));
+    NSTextField *example = [self mono:@"cns say \"Hello\" --voice \"<voice name>\" -o hello.wav\ncns voices\ncns status" size:12];
+    example.accessibilityLabel = L(@"Example commands");
+    self.cliButton = [self small:L(@"Install the cns command") symbol:@"terminal" action:@selector(installCLI:)];
+    self.cliStatus = OVWrapLabel(@"", 13, OVColor(OVRoleMuted));
+    NSStackView *row = OVHStack(@[self.cliButton, self.cliStatus, OVSpacer()], 12);
+    row.alignment = NSLayoutAttributeCenterY;
+    self.cliPathHint = OVWrapLabel(@"", 13, OVColor(OVRoleMuted));
+    self.cliPathLine = [self mono:@"" size:12];
+    self.cliPathLine.accessibilityLabel = L(@"Line for your shell file");
+    NSButton *copy = [self small:L(@"Copy") symbol:@"doc.on.doc" action:@selector(copyPathLine:)];
+    copy.accessibilityLabel = L(@"Copy the PATH line");
+    NSStackView *line = OVHStack(@[self.cliPathLine, OVSpacer(), copy], 8);
+    line.alignment = NSLayoutAttributeCenterY;
+    self.cliPathBlock = Column(@[self.cliPathHint, [self boxed:line]], 6);
+    self.cliPathBlock.hidden = YES;
+    return OVStepCard(0, @"terminal", L(@"Command line"), nil, Column(@[hint, [self boxed:example], row, self.cliPathBlock], 12));
+}
+
+- (void)refreshCLI {
+    OVCLIState state = OVCLIStateAt(CLISource(), UserHome());
+    self.cliButton.hidden = state == OVCLIInstalled;
+    self.cliStatus.stringValue = self.cliError ?: state == OVCLIInstalled ? [NSString stringWithFormat:L(@"Installed: %@"), OVCLILinkPath(UserHome())] : @"";
+    self.cliStatus.textColor = OVColor(self.cliError ? OVRoleErr : OVRoleMuted);
+    self.cliStatus.hidden = !self.cliStatus.stringValue.length;
+    if (state != OVCLIInstalled) { self.cliPathBlock.hidden = YES; return; }
+    NSString *home = UserHome(), *shell = UserShell();
+    __weak OVAPIPage *w = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *path = OVCLIShellPath(shell);
+        dispatch_async(dispatch_get_main_queue(), ^{ [w showPath:path home:home shell:shell]; });
+    });
+}
+
+/// Only says which line to add: the user's shell files are theirs.
+- (void)showPath:(NSString *)path home:(NSString *)home shell:(NSString *)shell {
+    NSString *name = shell.lastPathComponent;
+    BOOL fish = [name isEqualToString:@"fish"];
+    NSString *file = fish ? @"~/.config/fish/config.fish" : [name isEqualToString:@"bash"] ? @"~/.bash_profile" : @"~/.zshrc";
+    self.cliPathBlock.hidden = path && OVCLIPathHasBin(path, home);
+    self.cliPathHint.stringValue = [NSString stringWithFormat:L(@"If Terminal does not find cns, add this line to %@ and open a new window:"), file];
+    self.cliPathLine.stringValue = fish ? @"fish_add_path ~/.local/bin" : @"export PATH=\"$HOME/.local/bin:$PATH\"";
+}
+
+- (void)installCLI:(id)s {
+    NSString *err = nil;
+    self.cliError = OVCLIInstall(CLISource(), UserHome(), &err) ? nil : err;
+    [self refreshCLI];
+    NSAccessibilityPostNotificationWithUserInfo(NSApp, NSAccessibilityAnnouncementRequestedNotification,
+        @{NSAccessibilityAnnouncementKey: self.cliStatus.stringValue, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
+}
+
+- (void)copyPathLine:(NSButton *)b { [self copyText:self.cliPathLine.stringValue from:b secret:NO]; }
 
 - (NSView *)jobsCard {
     self.jobRows = OVVStack(@[], 8);
@@ -278,7 +365,7 @@ static NSString *DateText(NSDate *d) {
 
 - (void)loadView {
     NSView *header = OVPageHeader(L(@"API & Bridge"), L(@"Let other apps and scripts on this Mac use your voices."), nil);
-    NSMutableArray *views = [NSMutableArray arrayWithObjects:header, [self localCard], [self keyCard], [self quickStartCard], [self jobsCard], nil];
+    NSMutableArray *views = [NSMutableArray arrayWithObjects:header, [self localCard], [self keyCard], [self quickStartCard], [self openAICard], [self cliCard], [self jobsCard], nil];
     [views addObject:[self bridgeCard]];
     self.view = OVPageScroll(views);
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -288,6 +375,7 @@ static NSString *DateText(NSDate *d) {
     [nc addObserver:self selector:@selector(refreshBridge) name:OVNetworkModeDidChangeNotification object:nil];
     [self refresh];
     [self refreshBridge];
+    [self refreshCLI];
 }
 
 - (void)viewDidDisappear {
@@ -318,6 +406,26 @@ static NSString *DateText(NSDate *d) {
     return [lines componentsJoinedByString:@"\n"];
 }
 
+// The key is never written into these: they read it from CNS_KEY, so it stays out of shell history.
+- (NSString *)curlExample {
+    return [@[@"# CNS_KEY holds your API key",
+              [NSString stringWithFormat:@"curl -s %@/v1/audio/speech -o speech.wav \\", OVAPI.shared.baseURL],
+              @"  -H \"Authorization: Bearer $CNS_KEY\" -H \"Content-Type: application/json\" \\",
+              @"  -d '{\"model\": \"tts-1\", \"voice\": \"<voice name>\", \"input\": \"Hello from my Mac\"}'"] componentsJoinedByString:@"\n"];
+}
+
+- (NSString *)pythonExample {
+    return [@[@"# pip install openai",
+              @"import os",
+              @"from openai import OpenAI",
+              @"",
+              [NSString stringWithFormat:@"client = OpenAI(base_url=\"%@/v1\", api_key=os.environ[\"CNS_KEY\"])", OVAPI.shared.baseURL],
+              @"client.audio.speech.create(",
+              @"    model=\"tts-1\", voice=\"<voice name>\", input=\"Hello from my Mac\",",
+              @"    response_format=\"wav\",",
+              @").write_to_file(\"speech.wav\")"] componentsJoinedByString:@"\n"];
+}
+
 - (void)refresh {
     OVAPI *api = OVAPI.shared;
     self.enableSwitch.on = api.enabled;
@@ -334,6 +442,8 @@ static NSString *DateText(NSDate *d) {
     self.keyLabel.stringValue = self.keyShown ? api.currentKey : @"cns_••••••••••••••••••••";
     self.keyLabel.accessibilityValue = self.keyShown ? api.currentKey : L(@"hidden");
     self.snippetLabel.stringValue = [self snippetWithKey:@"<your key>"];
+    self.curlLabel.stringValue = [self curlExample];
+    self.pythonLabel.stringValue = [self pythonExample];
     [self refreshJobs];
 }
 
@@ -379,6 +489,8 @@ static NSString *DateText(NSDate *d) {
 - (void)copyAddress:(NSButton *)b { [self copyText:OVAPI.shared.baseURL from:b secret:NO]; }
 - (void)copyKey:(NSButton *)b { [self copyText:OVAPI.shared.currentKey from:b secret:YES]; }
 - (void)copySnippet:(NSButton *)b { [self copyText:[self snippetWithKey:OVAPI.shared.currentKey] from:b secret:YES]; }
+- (void)copyCurl:(NSButton *)b { [self copyText:[self curlExample] from:b secret:NO]; }
+- (void)copyPython:(NSButton *)b { [self copyText:[self pythonExample] from:b secret:NO]; }
 - (void)openJobs:(id)s { OVNavigate(@"jobs"); }
 
 - (void)toggleKey:(id)s {

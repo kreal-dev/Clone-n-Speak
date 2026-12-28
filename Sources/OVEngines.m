@@ -372,7 +372,7 @@ static BOOL IsWeightId(NSString *i) { return [i hasPrefix:@"rvc-core"] || [i has
 
 /// Commands of the main engine that load the voice or speech models (or the separation / enhancement models).
 + (NSSet<NSString *> *)modelLoadingCommands {
-    return [NSSet setWithObjects:@"synth", @"clone", @"transcribe", @"prepare", @"train_voice", @"install_accent", @"enhance",
+    return [NSSet setWithObjects:@"synth", @"clone", @"transcribe", @"vox_sample", @"prepare", @"train_voice", @"install_accent", @"enhance", @"subtitles", @"prepare_dataset", @"train_lora",
                                  @"sep_vocals", @"dfn_apply", nil];
 }
 
@@ -463,21 +463,31 @@ static BOOL IsWeightId(NSString *i) { return [i hasPrefix:@"rvc-core"] || [i has
     return nil;
 }
 
+/// The path as the kernel sees it, which is what the sandbox compares: every symlink followed, also in front of folders not
+/// created yet. Not stringByResolvingSymlinksInPath: it cuts /private off, and a rule for /tmp/x matches nothing.
+static NSString *RealPath(NSString *path) {
+    char buf[PATH_MAX];
+    if (realpath(path.fileSystemRepresentation, buf)) return [NSString stringWithUTF8String:buf];
+    NSString *parent = path.stringByDeletingLastPathComponent;
+    if (!parent.length || [parent isEqualToString:path]) return path;
+    return [RealPath(parent) stringByAppendingPathComponent:path.lastPathComponent];
+}
+
 static NSString *DarwinDir(int name, NSString *fallback) {
     char buf[PATH_MAX];
     if (confstr(name, buf, sizeof buf) == 0) return fallback;
-    return [[NSString stringWithUTF8String:buf] stringByResolvingSymlinksInPath];
+    return RealPath([NSString stringWithUTF8String:buf]);
 }
 
 /// `-f engine.sb -D KEY=VALUE ...` for sandbox-exec. net: @"deny-ip" or @"allow". At most four extra write folders.
 + (NSArray<NSString *> *)sandboxArgumentsWithFile:(NSString *)file net:(NSString *)net work:(NSString *)work out:(NSString *)out
                                             roots:(NSArray<NSString *> *)roots {
     NSMutableArray *a = [NSMutableArray arrayWithObjects:@"-f", file, nil];
-    NSString *w = work.stringByResolvingSymlinksInPath;
+    NSString *w = RealPath(work);
     NSMutableDictionary<NSString *, NSString *> *d = [NSMutableDictionary dictionaryWithDictionary:@{
-        @"NET": net, @"WORK": w, @"OUT": (out ?: work).stringByResolvingSymlinksInPath,
+        @"NET": net, @"WORK": w, @"OUT": RealPath(out ?: work),
         @"DCACHE": DarwinDir(_CS_DARWIN_USER_CACHE_DIR, w), @"DTEMP": DarwinDir(_CS_DARWIN_USER_TEMP_DIR, w)}];
-    for (int i = 0; i < 4; i++) d[[NSString stringWithFormat:@"ROOT%d", i + 1]] = i < (int)roots.count ? roots[i].stringByResolvingSymlinksInPath : w;
+    for (int i = 0; i < 4; i++) d[[NSString stringWithFormat:@"ROOT%d", i + 1]] = i < (int)roots.count ? RealPath(roots[i]) : w;
     for (NSString *k in [d.allKeys sortedArrayUsingSelector:@selector(compare:)]) [a addObjectsFromArray:@[@"-D", [NSString stringWithFormat:@"%@=%@", k, d[k]]]];
     return a;
 }
@@ -596,9 +606,9 @@ static OVProcessSpec *Refused(NSString *why) {
     for (NSString *r in [roots arrayByAddingObjectsFromArray:@[work, out]])
         [NSFileManager.defaultManager createDirectoryAtPath:r withIntermediateDirectories:YES attributes:nil error:nil];
     // The folders the script may write results to, for its own output containment (cns_stems, cns_ytdl, ...).
-    NSMutableArray *allowed = [NSMutableArray arrayWithObject:work.stringByResolvingSymlinksInPath];
-    if (toOutputs) [allowed addObject:out.stringByResolvingSymlinksInPath];
-    for (NSString *r in roots) [allowed addObject:r.stringByResolvingSymlinksInPath];
+    NSMutableArray *allowed = [NSMutableArray arrayWithObject:RealPath(work)];
+    if (toOutputs) [allowed addObject:RealPath(out)];
+    for (NSString *r in roots) [allowed addObject:RealPath(r)];
     env[@"CNS_ALLOWED_ROOTS"] = [allowed componentsJoinedByString:@":"];
     NSArray *sb = [OVEngines sandboxArgumentsWithFile:file net:denyNet ? @"deny-ip" : @"allow" work:work out:out roots:roots];
     env[@"CNS_SANDBOXED"] = @"1";   // the scripts must not wrap their children a second time

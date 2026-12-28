@@ -181,6 +181,7 @@ NSButton *OVIconButton(NSString *symbol, NSString *tooltip, id target, SEL actio
     b.bezelStyle = NSBezelStyleRegularSquare;
     b.bordered = NO;
     b.toolTip = tooltip;
+    b.accessibilityLabel = tooltip;   // VoiceOver read the symbol's own name ("trash", "add") in place of what the button does
     b.imageScaling = NSImageScaleProportionallyUpOrDown;
     b.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:15 weight:NSFontWeightRegular];
     b.contentTintColor = OVColor(OVRoleMuted);
@@ -408,6 +409,9 @@ void OVPin(NSView *view, NSView *container, NSEdgeInsets i) {
 void OVFillWidth(NSArray<NSView *> *views, NSStackView *stack) {
     for (NSView *v in views) {
         v.translatesAutoresizingMaskIntoConstraints = NO;
+        // a view that insists on its own width would hold the whole window narrow: here it is told to fill
+        if ([v contentHuggingPriorityForOrientation:NSLayoutConstraintOrientationHorizontal] >= NSLayoutPriorityWindowSizeStayPut)
+            [v setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
         [v.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-(stack.edgeInsets.left + stack.edgeInsets.right)].active = YES;
     }
 }

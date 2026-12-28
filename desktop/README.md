@@ -1,6 +1,6 @@
 # The Windows and Linux app
 
-The interface, voices and tasks of the Mac app on PyTorch, with VoxCPM2 as a second speech engine. What it does and how to install
+The interface, voices and tasks of the Mac app on PyTorch. What it does and how to install
 it: [the main README](../README.md). This page is for running it from the source and changing it.
 
 ## Run without building
@@ -26,7 +26,7 @@ folder. `CNS_HOME` moves the whole profile, for example for tests.
 | `app/jobs.py`, `models.py`, `store.py` | tasks and the engine process, models and downloads, voices, settings and history |
 | `app/localapi.py`, `bridge.py`, `plugins.py` | the local API, the Cloudflare tunnel, plugins |
 | `engine/worker_torch.py` | imports `Sources/worker.py` and replaces what touches MLX, so text, style, scoring and accent logic stay shared with the Mac |
-| `engine/vox_engine.py`, `vox_train.py` | VoxCPM2: speech and LoRA training |
+| `engine/vox_engine.py`, `vox_train.py` | VoxCPM2 on PyTorch: speech and LoRA training. What it shares with the Mac is in `Sources/cns_vox.py`, `cns_subtitles.py`, `cns_dataset.py`; the Mac's own half is `cns_vox_mlx.py`, `cns_vox_train.py` |
 | `engine/pro.py` | RVC, Seed-VC, stems and YouTube: the Mac modules (`Sources/cns_rvc.py`, `cns_train.py`…) with what is macOS in them replaced |
 | `engine/realtime.py` | the live voice: microphone, model and output in one process |
 | `ui/` | plain HTML, CSS and JavaScript, no build step; colors and Russian come from `Resources/`, new strings from `ui/ru.json` |

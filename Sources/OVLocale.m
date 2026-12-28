@@ -1,4 +1,5 @@
 #import "OVLocale.h"
+#import "OVPauseTag.h"
 #import <NaturalLanguage/NaturalLanguage.h>
 
 NSString *const OVAppName = @"Clone'n'Speak";
@@ -68,7 +69,16 @@ NSString *L(NSString *english) {
     return [[name substringToIndex:1].uppercaseString stringByAppendingString:[name substringFromIndex:1]];
 }
 
++ (NSString *)spokenLanguage:(NSString *)code {
+    NSString *name = [self nameForLanguage:code];
+    if (![[self uiLanguage] hasPrefix:@"ru"]) return name;
+    name = name.localizedLowercaseString;
+    return [name hasSuffix:@"кий"] ? [NSString stringWithFormat:@"по-%@", [name substringToIndex:name.length - 1]]
+                                   : [NSString stringWithFormat:@"на языке «%@»", name];
+}
+
 + (NSString *)detectLanguage:(NSString *)text {
+    text = OVStripPauses(text);
     if (text.length < 3) return nil;
     NLLanguageRecognizer *r = [NLLanguageRecognizer new];
     [r processString:text.length > 2000 ? [text substringToIndex:2000] : text];

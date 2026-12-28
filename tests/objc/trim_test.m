@@ -102,6 +102,11 @@ static void testRefusesBadRanges(void) {
 }
 
 static void testSelectionMath(void) {
+    NSTimeInterval from, to;
+    OVTrimPreview(YES, 2, 8, &from, &to); CHECK(from == 2 && to == 3, "the second after the start: %g–%g", from, to);
+    OVTrimPreview(NO, 2, 8, &from, &to); CHECK(from == 7 && to == 8, "the last second before the end: %g–%g", from, to);
+    OVTrimPreview(NO, 7.5, 8, &from, &to); CHECK(from == 7.5 && to == 8, "never before the start: %g–%g", from, to);
+    OVTrimPreview(YES, 7.5, 8, &from, &to); CHECK(from == 7.5 && to == 8, "never past the end: %g–%g", from, to);
     const double d = 10, m = OVTrimMinKeep;
     CHECK(OVClampTrimStart(-3, 8, d, m) == 0, "start below 0");
     CHECK(OVClampTrimStart(2, 8, d, m) == 2, "start inside");

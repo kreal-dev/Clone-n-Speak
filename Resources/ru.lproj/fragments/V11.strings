@@ -1,0 +1,17 @@
+"Create voices" = "Создать голоса";
+"More voices" = "Ещё голоса";
+"The chosen voice goes to your list: it gets a name, moods and every language." = "Выбранный голос попадёт в ваш список: получит имя, настроения и все языки.";
+"The description has changed: create new voices" = "Описание изменилось: создайте новые голоса";
+"Play voice %lu" = "Прослушать голос %lu";
+"Listen to this voice" = "Послушать этот голос";
+"Voice %lu" = "Голос %lu";
+"This voice will speak" = "Будет говорить этот голос";
+"Choose" = "Выбрать";
+"In English or Chinese: gender, age, timbre, mood, pace. Create voices, listen to them and choose one: it will say any text." = "По-английски или по-китайски: пол, возраст, тембр, настроение, темп. Создайте голоса, послушайте и выберите один: он озвучит любой текст.";
+"Creating voices" = "Создаются голоса";
+"Listen to the voices and choose one, then press Speak." = "Послушайте голоса, выберите один и нажмите «Озвучить».";
+"Creating a voice…" = "Придумываю голос…";
+"Creating voice {i} of {n}…" = "Придумываю голос {i} из {n}…";
+"This designed voice is gone: create new voices." = "Этого придуманного голоса больше нет: создайте новые.";
+"Man" = "Мужчина";
+"Woman" = "Женщина";

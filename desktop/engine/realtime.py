@@ -25,6 +25,9 @@ import media  # noqa: E402
 
 RATE = rt.SAMPLE_RATE
 VIRTUAL = ("cable", "voicemeeter", "virtual", "null", "blackhole", "loopback")
+SPEAKERS = ("speaker", "динамики", "динаміки", "built-in audio analog")
+EARS = ("headphone", "headset", "earphone", "hands-free", "наушники", "навушники", "гарнитура", "гарнітура", "usb", "bluetooth", "hdmi")
+ONBOARD = ("realtek", "conexant", "cirrus", "senary", "smart sound", "high definition audio", "built-in")
 
 
 # ------------------------------------------------------------------------------------------------ devices
@@ -39,10 +42,34 @@ def _hostapi(sd):
     return i if i >= 0 else 0
 
 
+def has_battery():
+    """A laptop: there the sound chip's "Speakers" are the built-in ones."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class Power(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_ubyte) for n in ("ac", "battery", "percent", "saver")] + [("left", ctypes.c_ulong), ("full", ctypes.c_ulong)]
+            s = Power()
+            return bool(ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(s))) and s.battery not in (128, 255)
+        return any(n.startswith("BAT") for n in os.listdir("/sys/class/power_supply"))
+    except (OSError, AttributeError):
+        return False
+
+
+def speakers(name, laptop):
+    """"builtin": surely the computer's own speakers (no monitoring); "maybe": probably speakers (only warn); else None."""
+    n = name.lower()
+    if any(w in n for w in EARS + VIRTUAL) or not any(w in n for w in SPEAKERS):
+        return None
+    return "builtin" if laptop and any(w in n for w in ONBOARD) else "maybe"
+
+
 def devices():
     sd = media.sound()
     api = _hostapi(sd)
     info, out = sd.query_hostapis(api), {"inputs": [], "outputs": []}
+    laptop = has_battery()
     for i, d in enumerate(sd.query_devices()):
         if d["hostapi"] != api:
             continue
@@ -50,7 +77,8 @@ def devices():
             out["inputs"].append({"id": d["name"], "name": d["name"], "default": i == info["default_input_device"]})
         if d["max_output_channels"] > 0:
             out["outputs"].append({"id": d["name"], "name": d["name"], "default": i == info["default_output_device"],
-                                   "virtual": any(v in d["name"].lower() for v in VIRTUAL)})
+                                   "virtual": any(v in d["name"].lower() for v in VIRTUAL),
+                                   "speakers": speakers(d["name"], laptop)})
     return out
 
 

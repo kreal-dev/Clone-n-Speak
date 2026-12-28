@@ -5,6 +5,7 @@ import re
 from typing import NoReturn
 
 import cns_core as core
+import cns_pause
 
 MAX_ITEMS = 500
 MAX_CHARS = 8000
@@ -60,7 +61,7 @@ def clean_markdown(text):
 
 
 def slugify(text):
-    chars = [c.lower() if c.isalnum() else "-" for c in text]
+    chars = [c.lower() if c.isalnum() else "-" for c in cns_pause.strip(text)]
     slug = re.sub(r"-+", "-", "".join(chars)).strip("-")[:SLUG_MAX].strip("-")
     return slug or "item"
 

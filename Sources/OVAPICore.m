@@ -56,7 +56,7 @@ NSString *OVAPIUploadPath(NSString *uploadId) {
 }
 
 NSString *OVAPIOutputPath(NSString *name, NSString *ext) {
-    if (!IsNameToken(name, 64) || ![@[@"wav", @"m4a", @"flac"] containsObject:ext ?: @""]) return nil;
+    if (!IsNameToken(name, 64) || ![@[@"wav", @"m4a", @"flac", @"json"] containsObject:ext ?: @""]) return nil;
     return [[OVPaths apiOut] stringByAppendingPathComponent:[name stringByAppendingPathExtension:ext]];
 }
 
@@ -70,6 +70,7 @@ BOOL OVAPIPathIsInsideOut(NSString *path) {
 NSString *OVAPIMimeTypeForExtension(NSString *ext) {
     if ([ext isEqualToString:@"m4a"]) return @"audio/mp4";
     if ([ext isEqualToString:@"flac"]) return @"audio/flac";
+    if ([ext isEqualToString:@"json"]) return @"application/json";
     return @"audio/wav";
 }
 
@@ -83,6 +84,8 @@ static NSDictionary *Reject(NSString **error, NSString *why) {
 static BOOL IsNumber(id v) {
     return [v isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)v) != CFBooleanGetTypeID();
 }
+
+static BOOL IsTrue(id v) { return [v isKindOfClass:NSNumber.class] && [v boolValue]; }
 
 static double Clamp(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -109,6 +112,13 @@ static BOOL IsCatalogId(id v) {
     return YES;
 }
 
+NSDictionary *OVAPIResolveEngine(NSDictionary *params, BOOL voxSelected) {
+    if (![params isKindOfClass:NSDictionary.class] || !IsTrue(params[@"appEngine"]) || params[@"engine"]) return params;
+    NSMutableDictionary *p = [params mutableCopy];
+    p[@"engine"] = voxSelected ? @"voxcpm2" : @"omnivoice";
+    return p;
+}
+
 NSDictionary *OVAPINormalizeSynth(NSDictionary *p, NSSet<NSString *> *voiceIds, NSArray<NSString *> *moodIds, NSString **error) {
     if (![p isKindOfClass:NSDictionary.class]) return Reject(error, @"body must be an object");
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
@@ -117,6 +127,11 @@ NSDictionary *OVAPINormalizeSynth(NSDictionary *p, NSSet<NSString *> *voiceIds, 
     if (!text.length) return Reject(error, @"text is empty");
     if (text.length > 20000) return Reject(error, @"text is too long");
     out[@"text"] = text;
+    if (p[@"designedId"]) {
+        if (![p[@"designedId"] isKindOfClass:NSString.class] || [p[@"designedId"] rangeOfString:@"^d[0-9]{1,24}$" options:NSRegularExpressionSearch].location == NSNotFound)
+            return Reject(error, @"bad designedId");
+        out[@"designedId"] = p[@"designedId"];
+    }
     id voice = p[@"voiceId"] ?: p[@"voice"];
     if (voice) {
         if (!IsCatalogId(voice) || ![voiceIds containsObject:voice]) return Reject(error, @"unknown voice");
@@ -133,6 +148,18 @@ NSDictionary *OVAPINormalizeSynth(NSDictionary *p, NSSet<NSString *> *voiceIds, 
     if (p[@"speed"]) {
         if (!IsNumber(p[@"speed"]) || isnan([p[@"speed"] doubleValue])) return Reject(error, @"speed must be a number");
         out[@"speed"] = @(Clamp([p[@"speed"] doubleValue], 0.5, 2.0));
+    }
+    if (p[@"engine"]) {
+        if (![@[@"omnivoice", @"voxcpm2", @"more"] containsObject:p[@"engine"]]) return Reject(error, @"unknown engine");
+        out[@"engine"] = p[@"engine"];
+    }
+    if (p[@"mode"]) {
+        if (![@[@"clone", @"ultimate"] containsObject:p[@"mode"]]) return Reject(error, @"unknown mode");
+        out[@"mode"] = p[@"mode"];
+    }
+    if (p[@"instruction"]) {
+        if (![p[@"instruction"] isKindOfClass:NSString.class] || [p[@"instruction"] length] > 500) return Reject(error, @"bad instruction");
+        out[@"instruction"] = p[@"instruction"];
     }
     id fmt = p[@"format"] ?: @"wav";
     if (![@[@"wav", @"m4a", @"flac"] containsObject:fmt]) return Reject(error, @"unknown format");

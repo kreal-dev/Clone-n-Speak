@@ -33,6 +33,13 @@ import wave
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # cns_core and the cns_* modules sit next to this file
 import cns_core as core  # noqa: E402
 from cns_core import frames_db, track_f0  # noqa: E402,F401  (kept importable from here)
+import cns_loudness  # noqa: E402
+import cns_accent  # noqa: E402
+import cns_emotion  # noqa: E402
+import cns_folder  # noqa: E402
+import cns_tags  # noqa: E402
+import cns_pause  # noqa: E402
+import cns_studio  # noqa: E402
 _biquad, _compress = core.biquad, core.compress
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -62,7 +69,32 @@ def status(msg):
 # --------------------------------------------------------------------------
 _LANG = os.environ.get("OV_LANG", "en")
 _RU = {
+    "Converting to your voice: {i} of {n}…": "Перевожу в ваш голос: {i} из {n}…",
+    "Speaking {lang} in your voice: {i} of {n}…": "Озвучиваю вашим голосом ({lang}): {i} из {n}…",
+    "Speaking in your voice: {i} of {n}…": "Озвучиваю вашим голосом: {i} из {n}…",
     "Optimizing the model for this Mac ({bits})…": "Оптимизирую модель под этот Mac ({bits})…",
+    "Loading VoxCPM2…": "Загрузка VoxCPM2…",
+    "Finishing the sound…": "Довожу звук…",
+    "Preparing the emotion {i} of {n} (once per voice)…": "Готовлю эмоцию {i} из {n} (один раз на голос)…",
+    "Choose a voice first: this model speaks with a cloned voice.": "Сначала выберите голос: эта модель говорит клонированным голосом.",
+    "This model is not downloaded yet: see the Models page.": "Эта модель ещё не скачана: страница «Модели».",
+    "Loading the model…": "Загрузка модели…",
+    "The model stayed silent on: {phrase}": "Модель не произнесла фразу: {phrase}",
+    "This model has no emotions by name, so the text was spoken plainly.": "Эта модель не умеет эмоции по названию: текст сказан как обычно.",
+    "Choose a voice: OmniVoice takes emotions from its recordings. Spoken without them.": "Выберите голос: эмоции OmniVoice берёт из его записей. Сказано без эмоций.",
+    "To speak with emotions, download VoxCPM2 on the Models page. Spoken without them.": "Чтобы говорить с эмоциями, скачайте VoxCPM2 на странице «Модели». Сказано без эмоций.",
+    "Some emotions didn’t sound like this voice, so those phrases are spoken plainly.": "Часть эмоций вышла непохоже на этот голос: эти фразы сказаны обычно.",
+    "The last saved step is gone: continuing from step {n}.": "Последнего шага нет: продолжаю с шага {n}.",
+    "No saved steps are left: start the training again.": "Сохранённых шагов не осталось: начните обучение заново.",
+    "VoxCPM2 is not installed. Download it on the Models page.": "VoxCPM2 не установлена. Скачайте её на странице «Модели».",
+    "Describe the voice first: VoxCPM2 creates it from your words.": "Сначала опишите голос: VoxCPM2 создаст его по вашим словам.",
+    "This LoRA is not for VoxCPM2.": "Этот LoRA не для VoxCPM2.",
+    "Listening for the subtitles…": "Слушаю запись для субтитров…",
+    "Cutting the recordings into phrases…": "Режу записи на фразы…",
+    "Writing down phrase {i} of {n}…": "Записываю текст фразы {i} из {n}…",
+    "The recordings have too little speech. Add at least a minute.": "В записях слишком мало речи. Добавьте хотя бы минуту.",
+    "Reading the phrases…": "Читаю фразы…",
+    "Training…": "Обучение…",
     "Merging the LoRA adapter…": "Вливаю LoRA-адаптер…",
     "Loading the voice model · {bits}-bit…": "Загрузка модели голоса · {bits} бит…",
     "Loading Whisper · {bits}-bit…": "Загрузка Whisper · {bits} бит…",
@@ -90,6 +122,7 @@ _RU = {
     "Choosing the take that sounds most like you…": "Выбираю дубль, который больше всего похож на вас…",
     "Ukrainian or Russian? Transcribing both…": "Украинский или русский? Распознаю оба варианта…",
     " · take {a} of {b}": " · дубль {a} из {b}",
+    "Checking the stress you placed…": "Проверяю ударение, которое вы поставили…",
     "Choosing the best take of each phrase…": "Выбираю лучший дубль каждой фразы…",
     "Listening to how the voice speaks {lang} now…": "Слушаю, как голос говорит сейчас: {lang}…",
     "Round {r} of {n}: the voice practises {lang}…": "Раунд {r} из {n}: голос тренирует произношение ({lang})…",
@@ -264,10 +297,11 @@ _TAG_RE = re.compile(r"\[(?:" + "|".join(NONVERBAL_TAGS) + r")\]")
 # Ukrainian word stress
 # --------------------------------------------------------------------------
 STRESS = "́"   # combining acute: виши́вка
-# How a stress is written for the model. "none": marks never reach it — OmniVoice follows a mark only weakly (56 %)
-# and every mark pushes Ukrainian towards Russian pronunciation (see README → Stress); marks steer the choice of
-# takes in auto-improve instead. Other notations exist for tools/stress_eval.py.
-STRESS_NOTATION = os.environ.get("OV_STRESS_NOTATION", "none")
+# How a stress is written for the model. Ukrainian: "none" — marks never reach it, OmniVoice follows a mark only weakly
+# (56 %) and every mark pushes Ukrainian towards Russian pronunciation (see README → Stress). Other languages: "upper",
+# the stressed vowel as a capital (дусИ), the notation Russian speech follows best (tools/stress_eval.py). In every
+# language a word the person marked is listened to afterwards and said again when the stress fell elsewhere.
+STRESS_NOTATION = os.environ.get("OV_STRESS_NOTATION") or None
 _stressifier = None   # (one stress per word, ambiguous words skipped), (all variants) — or False when unavailable
 
 
@@ -336,7 +370,7 @@ def stress_uk_text(text):
 def encode_stress(text, how=None):
     """Rewrites "ви́шивка" the way the model hears a stress best: kept as the combining mark, or as an upper-case
     vowel (вИшивка), a "+" before the vowel (в+ишивка), a spacing acute (ви´шивка) — or dropped ("none")."""
-    how = how or STRESS_NOTATION
+    how = how or STRESS_NOTATION or "none"
     text = unicodedata.normalize("NFC", text)
     if how == "combining":
         return text
@@ -351,6 +385,15 @@ def encode_stress(text, how=None):
         else:
             out.append(c)
     return "".join(out)
+
+
+def stress_for_model(text, language):
+    """The text as the model reads it: hand-placed marks in the notation of the language."""
+    if STRESS not in unicodedata.normalize("NFD", text):
+        return text
+    how = STRESS_NOTATION or ("none" if language in ("uk", "ukrainian") else "upper")
+    # Latin letters carry their accents in the spelling (é, á): only Cyrillic vowels are rewritten
+    return re.sub(r"[А-Яа-яЁёІіЇїЄєҐґ'\u0301]+", lambda m: encode_stress(m.group(0), how), text)
 
 
 def _wide(ch):
@@ -412,8 +455,71 @@ def split_segments(text, max_chars=160):
     return out
 
 
+def plan_speech(text, max_chars=160):
+    """(segments, gaps, lead, tail): split_segments of the text between pause tags. gaps[i] is the silence asked for after
+    segment i; lead and tail are the silences asked for before the first and after the last one (seconds)."""
+    lead, parts = cns_pause.split(text)
+    segments, gaps, tail = [], {}, 0.0
+    for part, pause in parts:
+        segments += split_segments(part, max_chars)
+        if pause and segments:
+            gaps[len(segments) - 1] = pause
+    if segments:
+        tail = gaps.pop(len(segments) - 1, 0.0)
+    return segments, gaps, lead, tail
+
+
+def map_speech(text, fn):
+    """fn applied to the text between pause and emotion tags; the tags stay as they are (nothing in them must become words)."""
+    marks = [m for m in cns_emotion.TAG.finditer(text) if cns_emotion._ours(m)]
+    if marks:
+        def keep(s):  # the spaces and paragraph breaks around a tag stay
+            if not s.strip():
+                return s
+            return s[: len(s) - len(s.lstrip())] + map_speech(s.strip(), fn) + s[len(s.rstrip()):]
+
+        out, last = "", 0
+        for m in marks:
+            out += keep(text[last:m.start()]) + m.group(0)
+            last = m.end()
+        return out + keep(text[last:])
+    parts = cns_pause.TAG.split(text)
+    if len(parts) == 1:
+        return fn(text)
+    tags = [m.group(0) for m in cns_pause.TAG.finditer(text)]
+    out = []
+    for i, part in enumerate(parts[::2]):
+        out.append(fn(part).strip() if part.strip() else "")
+        if i < len(tags):
+            out.append(tags[i])
+    return " ".join(x for x in out if x)
+
+
+def trim_edge(wav, sr, head=False, tail=False, keep=0.01):
+    """Cuts the quiet edge of a piece next to an asked-for pause, so that the silence there is as long as asked."""
+    import numpy as np
+    n = max(1, int(sr * 0.005))
+    if len(wav) < 2 * n or not (head or tail):
+        return wav
+    frames = wav[: len(wav) // n * n].reshape(-1, n)
+    db = 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1)) + 1e-9)
+    voiced = np.where(db > max(db.max() - 45, -60))[0]
+    if not len(voiced):
+        return wav
+    margin = int(sr * keep)
+    a = max(0, voiced[0] * n - margin) if head else 0
+    b = min(len(wav), (voiced[-1] + 1) * n + margin) if tail else len(wav)
+    out = np.array(wav[a:b], dtype=np.float32)
+    f = min(n, len(out) // 2)
+    if head and f:
+        out[:f] *= np.linspace(0, 1, f, dtype=np.float32)
+    if tail and f:
+        out[-f:] *= np.linspace(1, 0, f, dtype=np.float32)
+    return out
+
+
 def _norm_for_compare(s):
-    s = _TAG_RE.sub(" ", s)  # [laughter] is a sound, not a word Whisper should hear
+    s = _TAG_RE.sub(" ", cns_emotion.strip(cns_pause.TAG.sub(" ", s)))  # [laughter] is a sound, not a word Whisper should hear
     s = unicodedata.normalize("NFC", s.lower()).replace("\u0301", "").replace("\u00b4", "")  # Whisper never writes stress marks
     s = re.sub(r"\+(?=\w)", "", s)  # nor the "+" stress notation
     for ch in _APOSTROPHES + "'":
@@ -500,14 +606,15 @@ def write_wav(path, audio, sr=SR):
     return len(pcm) / sr
 
 
-def polish(wav, sr=SR, pad=0.1):
-    """Trim silence at the edges, even out loudness, soft fades — like upstream post-processing."""
+def polish(wav, sr=SR, pad=0.1, trim=True):
+    """Trim silence at the edges, even out loudness, soft fades — like upstream post-processing. trim=False keeps every
+    sample: a word may die away quieter than the cut would allow."""
     import numpy as np
     wav = np.asarray(wav, dtype=np.float32)
     db = frames_db(wav, sr)
     n = int(sr * 0.03)
     voiced = np.where(db > max(db.max() - 45, -60))[0]
-    if len(voiced):
+    if len(voiced) and trim:
         wav = wav[max(0, (voiced[0] - 2) * n): min(len(wav), (voiced[-1] + 3) * n)]
     rms = np.sqrt((wav ** 2).mean() + 1e-12)
     if rms > 1e-4:
@@ -516,6 +623,7 @@ def polish(wav, sr=SR, pad=0.1):
     if peak > 0.95:
         wav = wav * (0.95 / peak)
     f = min(len(wav) // 4, int(sr * 0.02))
+    wav = np.array(wav, dtype=np.float32)  # the fades must not write into the caller's samples
     if f > 0:
         wav[:f] *= np.linspace(0, 1, f)
         wav[-f:] *= np.linspace(1, 0, f)
@@ -556,6 +664,18 @@ def _clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+# The tempo the model itself is asked for. Measured on OmniVoice bf16, a clone of a synthetic voice, a Russian and an
+# English phrase, one seed, Whisper character errors: 0.8, 0.9, 1.0, 1.15, 1.25, 1.4 — 0 %; 0.7 — 8.5 % (ru);
+# 2.0 — 23 / 31 %. Every mood at speed 1.0 asks for 0.98–1.07, so no mood is time-stretched.
+PACE_MIN, PACE_MAX = 0.8, 1.25
+
+
+def model_pace(speed, pitch):
+    """The model's share of the tempo: the take must come out at `speed` after change_pitch played it 2^(pitch/12) times
+    faster. What lies outside PACE_MIN..PACE_MAX is cmd_synth's time stretch. Both speech engines use it."""
+    return _clamp((speed or 1.0) / 2 ** (pitch / 12.0), PACE_MIN, PACE_MAX)
+
+
 def resolve_style(style):
     """The Speech page's sliders → numbers the engine understands.
 
@@ -563,7 +683,7 @@ def resolve_style(style):
                       guidance and temperature were measured and do not move it
     energy     −1…1   relaxed ↔ energetic: pace, pauses, melody, presence and dynamics together
     pitch      semitones; the model speaks slower/faster and the take is resampled back, so the voice
-               gets deeper or lighter without vocoder artifacts
+               gets deeper or lighter without vocoder artifacts (past model_pace's bounds cmd_synth stretches)
     tone       −1…1   warm ↔ bright (tilt EQ)
     pauses     multiplier for the pauses between sentences and paragraphs
     volume     dB
@@ -850,6 +970,7 @@ def ensure_tts(spec):
     if _tts is not None and _tts_dir == path:
         return _tts
     unload_tts()
+    vox_unload()
     if spec.get("low_memory"):
         unload_stt()
     status(T("Loading the voice model · {bits}-bit…", bits=int(spec.get("bits") or 16)))
@@ -858,7 +979,7 @@ def ensure_tts(spec):
     from mlx_audio.tts.models.omnivoice import generation
     if not isinstance(generation.mx, _StepCounter):
         generation.mx = _StepCounter(generation.mx)
-    _tts = load_model(path)
+    _tts = load_model(cns_folder.clean(path))
     mx.eval(_tts.parameters())
     _tts_dir = path
     status(T("Model loaded in {sec} s", sec=f"{time.time() - t0:.0f}"))
@@ -876,6 +997,13 @@ def unload_tts():
     _free()
 
 
+def vox_unload():
+    """The other speech engines (cns_vox.py, cns_more.py): only one of all stays in memory."""
+    for name in ("cns_vox", "cns_more"):
+        if name in sys.modules:
+            sys.modules[name].unload()
+
+
 def ensure_stt(path, low_memory=False, bits=4):
     global _stt, _stt_path
     if not path:
@@ -887,9 +1015,10 @@ def ensure_stt(path, low_memory=False, bits=4):
     unload_stt()
     if low_memory:
         unload_tts()  # never keep both models on an 8 GB Mac
+        vox_unload()
     status(T("Loading Whisper · {bits}-bit…", bits=int(bits or 16)))
     from mlx_audio.stt.utils import load_model
-    _stt = load_model(path)
+    _stt = load_model(cns_folder.clean(path))
     _stt_path = path
     return _stt
 
@@ -1242,7 +1371,31 @@ def load_prompt(voice, tts):
     return {"tokens": tokens, "ref_text": ref_text}
 
 
-# A phrase per language for ensure_adapted(): everyday words, about eight seconds of speech.
+def whole_prompt(voice, language, tts):
+    """load_prompt, but a sample that stops in the middle of speech is used up to its last whole sentence: OmniVoice
+    carried the broken word over into the edges of the phrases."""
+    path, words = voice.get("prompt"), (voice.get("ref_text") or "").strip()
+    try:
+        if path and words and os.path.exists(voice["audio"]):
+            cut = path[: -len(".npz")] + ".whole.npz"
+            fresh = os.path.exists(cut) and os.path.getmtime(cut) >= max(os.path.getmtime(voice["audio"]), os.path.getmtime(path) if os.path.exists(path) else 0)
+            if fresh:
+                return load_prompt({"prompt": cut}, tts)
+            wav = load_mono(voice["audio"])
+            if cns_studio.cut_off(wav, SR):
+                found = cns_studio.whole_sentences(wav, words, SR, lambda t: _spoken(t, language))
+                if found:
+                    import tempfile
+                    with tempfile.TemporaryDirectory(prefix="cns-whole-") as tmp:
+                        write_wav(os.path.join(tmp, "s.wav"), found[0])
+                        save_prompt(cut, build_prompt(tts, os.path.join(tmp, "s.wav"), found[1]), found[1])
+                    return load_prompt({"prompt": cut}, tts)
+    except Exception:  # the sample as it is still speaks
+        traceback.print_exc(file=sys.stderr)
+    return load_prompt(voice, tts)
+
+
+# A phrase per language for training and narrators: everyday words, about eight seconds of speech.
 _BRIDGE = {
     "uk": "Привіт! Сьогодні чудовий день, щоб розповісти цікаву історію. Гарні гілки ялини хитаються від вітру, а їжачок біжить до річки.",
     "ru": "Привет! Сегодня отличный день, чтобы рассказать интересную историю. Широкие ветви ели качаются от ветра, а ёжик бежит к реке.",
@@ -1271,7 +1424,7 @@ def bridge_text(language, text):
     return out if _tlen(out) >= 30 else None
 
 
-# Second phrase per language for ensure_adapted(): more takes to choose from, different sounds
+# Second phrase per language for training: more takes to choose from, different sounds
 _BRIDGE_MORE = {
     "uk": "Добрий день! Я розповім вам про нашу нову колекцію тканин і про те, як їх обрати для вашого дому.",
     "ru": "Добрый день! Я расскажу вам о нашей новой коллекции тканей и о том, как выбрать их для вашего дома.",
@@ -1302,80 +1455,16 @@ def sample_print(voice):
         return None
 
 
-ADAPT_VERSION = 2  # adapted prompts older than this are learned again
+ADAPT_VERSION = 2  # the format of a trained prompt
 
 
 def ensure_adapted(req, language, text):
-    """Speech in a language other than the sample's keeps the sample's accent: the model continues the way
-    its prompt sounds. So the cloned voice first says short phrases in the target language and the best take
-    becomes the prompt for that language from then on — prompt and text now match, the accent is gone.
+    """Without Seed-VC speech keeps the voice's own sample, unless this language was trained with the button: nothing
+    is learned at speech time (with Seed-VC a narrator reads instead, see cns_accent).
 
-    "Best" is first of all *the most like the person*: each generated take drifts a little from the real voice
-    (ECAPA likeness 0.78…0.87 for one Russian sample), and picking only by pronunciation used to pick a take
-    that no longer sounded like them. So six takes are scored by likeness to the real sample, with Whisper's
-    pronunciation score as the tie-breaker. One round only: each further round drifts further.
-
-    Returns the path of the adapted prompt (cached in the voice's folder), or None when there is nothing to do."""
+    Returns the path of the trained prompt, or None."""
     voice = req["voice"]
-    path = voice.get("adapt_prompt")
-    if not path or not language:
-        return None
-    if os.path.exists(path):
-        import numpy as np
-        try:
-            with np.load(path) as data:
-                if int(data["version"]) >= ADAPT_VERSION:
-                    return path
-        except Exception:
-            pass
-        # learned by 1.0.0's method (one take, picked by pronunciation only): sounded less like the person
-    phrases = [b for b in (bridge_text(language, text), _BRIDGE_MORE.get(language)) if b]
-    if not phrases:
-        return None
-    low_memory = bool(req.get("low_memory"))
-    spec = dict(req["model"], low_memory=low_memory)
-    name = voice.get("adapt_name") or language
-    asr = req.get("asr_path") or (req.get("improve") or {}).get("asr_path")
-    status(T("Teaching the voice {lang} pronunciation (once per voice)…", lang=name))
-    tts = ensure_tts(spec)
-    base = load_prompt(voice, tts)
-    plan = [(phrase, k) for phrase in phrases for k in range(3)]
-    takes = []
-    for i, (phrase, k) in enumerate(plan):
-        status(T("Teaching the voice {lang} pronunciation: take {i} of {n}…", lang=name, i=i + 1, n=len(plan)))
-        _progress_window(i / len(plan) * 0.5, 0.5 / len(plan), 32)
-        takes.append({"text": phrase, "wav": _speak(tts, phrase, language, base, {}, seed=4242 + 97 * k)})
-    status(T("Choosing the take that sounds most like you…"))
-    me = sample_print(voice)
-    for t in takes:
-        t["like"] = likeness(voice_print(t["wav"]), me) if me is not None else 0.0
-        t["say"] = 0.0
-    if asr:
-        try:
-            stt = ensure_stt(asr, low_memory, req.get("asr_bits") or 8)
-            for t in takes:
-                heard = transcribe_wave(stt, t["wav"], language)
-                cer = char_error_rate(_spoken(t["text"], language), _spoken(heard, language))
-                t["say"] = 0.3 * (fluency(stt, t["wav"], t["text"], language) if _whisper_lang(language) else 0.0) - cer
-        except Exception:  # Whisper is a bonus here
-            traceback.print_exc(file=sys.stderr)
-        if low_memory:
-            unload_stt()
-        tts = ensure_tts(spec)
-    import numpy as np
-    # the two best takes together: measured on a Russian sample speaking Ukrainian, two takes cut Whisper's
-    # error rate from 5.7 % (original sample) to 2.6 % at about the same likeness (0.78 vs 0.81);
-    # a single take only got to 4.1 %
-    best = sorted(takes, key=lambda t: t["like"] + t["say"], reverse=True)[:2]
-    gap = np.zeros(int(SR * 0.25), dtype=np.float32)
-    sample = os.path.splitext(path)[0] + ".wav"
-    write_wav(sample, np.concatenate([best[0]["wav"], gap, best[1]["wav"]]) if len(best) > 1 else best[0]["wav"])
-    words = " ".join(t["text"] for t in best)
-    save_prompt(path, build_prompt(tts, sample, words), words, version=ADAPT_VERSION)
-    if me is not None:
-        likes = ", ".join(f"{t['like']:.2f}" for t in takes)
-        print(f"adapted prompt: takes' likeness {likes}", file=sys.stderr, flush=True)
-    return path
+    return voice["adapt_prompt"] if language and cns_accent.trained(voice) else None
 
 
 # --------------------------------------------------------------------------
@@ -1398,13 +1487,18 @@ SEEDVC_DEPS = ["torch==2.8.0", "torchaudio==2.8.0", "numpy<2", "librosa==0.10.2"
                "pyyaml", "scipy"]
 
 
-def narrator_instruct(wav, language):
-    """Voice-design tags for a native narrator close to the person: gender and pitch from the sample's pitch.
-    The converter keeps the narrator's pronunciation and rhythm and takes the timbre from the sample."""
+def voice_pitch(wav):
+    """Median pitch of a recording in Hz (120 when nothing is voiced)."""
     import numpy as np
     f0 = track_f0(wav)
     f0 = f0[f0 > 0]
-    hz = float(np.median(f0)) if len(f0) else 120.0
+    return float(np.median(f0)) if len(f0) else 120.0
+
+
+def narrator_instruct(wav, language):
+    """Voice-design tags for a native narrator close to the person: gender and pitch from the sample's pitch.
+    The converter keeps the narrator's pronunciation and rhythm and takes the timbre from the sample."""
+    hz = voice_pitch(wav)
     male = hz < 165
     tags = ["male" if male else "female", "low pitch" if hz < (105 if male else 185) else "moderate pitch"]
     if language == "en":
@@ -1412,24 +1506,151 @@ def narrator_instruct(wav, language):
     return clean_instruct(", ".join(tags), language)
 
 
-def convert_voice(spec, audio, target):
-    """Seed-VC v1 re-voices `audio` with the voice of the `target` recording (up to 25 s of it is used)."""
+# Runs inside Seed-VC's Python and serves conversions, one job (a JSON line) at a time, with its models loaded once;
+# every file is converted `passes` times (a further pass runs over the previous result). It ends with the engine that
+# started it: "Stop" kills the engine, and Seed-VC must not go on alone.
+_SERVE = r'''import argparse, json, os, shutil, sys, threading, time
+parent, job = int(sys.argv[1]), {}
+def quit():
+    if job:  # nobody is left to remove the recordings
+        shutil.rmtree(job["out"], ignore_errors=True)
+    os._exit(3)
+def watch():
+    while os.getppid() == parent:
+        time.sleep(0.3)
+    quit()
+threading.Thread(target=watch, daemon=True).start()
+answers = os.fdopen(os.dup(1), "w")
+os.dup2(2, 1)  # whatever Seed-VC prints goes to the log
+def answer(text):
+    try:
+        print(text, file=answers, flush=True)
+    except OSError:
+        quit()
+sys.path.insert(0, os.getcwd())
+sys.argv = sys.argv[:1]
+import inference
+load, kept = inference.load_models, []
+def once(args):
+    if not kept:
+        kept.append(load(args))
+    return kept[0]
+inference.load_models = once
+for line in sys.stdin:
+    job.update(json.loads(line))
+    for n, source in enumerate(job["sources"]):
+        answer("CNS %d" % (n + 1))
+        for p in range(job["passes"]):
+            inference.main(argparse.Namespace(source=source, target=job["target"], output=job["out"], diffusion_steps=job["steps"],
+                                              length_adjust=1.0, inference_cfg_rate=0.7, f0_condition=False, auto_f0_adjust=False,
+                                              semi_tone_shift=0, checkpoint=None, config=None, fp16=False))
+            try:  # what a conversion cached on the GPU would pile up
+                import torch
+                torch.mps.empty_cache()
+            except Exception:
+                pass
+            stem = os.path.splitext(os.path.basename(source))[0]
+            made = os.path.join(job["out"], "vc_%s_target_1.0_%d_0.7.wav" % (stem, job["steps"]))
+            if p + 1 < job["passes"]:
+                source = os.path.join(job["out"], stem + "p.wav")
+                shutil.move(made, source)
+            else:
+                shutil.move(made, os.path.join(job["out"], "done%03d.wav" % n))
+    job.clear()
+    answer("DONE")
+'''
+
+_seedvc = None  # (python, folder, offline), process, log
+
+
+def close_seedvc():
+    global _seedvc
+    if _seedvc:
+        _, run, log = _seedvc
+        _seedvc = None
+        run.kill()
+        run.wait()
+        for f in (run.stdin, run.stdout, log):
+            try:
+                f.close()
+            except OSError:  # a job it never read is still in the pipe
+                pass
+
+
+def keep_seedvc(req):
+    """Seed-VC stays loaded between speech jobs only with memory to spare: it takes several GB."""
+    try:
+        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2 ** 30
+    except (AttributeError, ValueError, OSError):
+        return False
+    return not req.get("low_memory") and total > 17
+
+
+def _seedvc_process(spec):
+    global _seedvc
     import subprocess
-    import tempfile
     root = spec["dir"]
-    with tempfile.TemporaryDirectory(dir=root) as tmp:
-        source, ref = os.path.join(tmp, "source.wav"), os.path.join(tmp, "target.wav")
-        write_wav(source, audio)
-        write_wav(ref, load_mono(target)[: SR * 25])
-        cmd = [spec["python"], "inference.py", "--source", source, "--target", ref, "--output", tmp,
-               "--diffusion-steps", "50", "--length-adjust", "1.0", "--inference-cfg-rate", "0.7", "--fp16", "False"]
-        run = subprocess.run(cmd, cwd=os.path.join(root, "seed-vc"), capture_output=True, text=True,
-                             env=dict(os.environ, PYTORCH_ENABLE_MPS_FALLBACK="1"))
-        out = os.path.join(tmp, "vc_source_target_1.0_50_0.7.wav")
-        if run.returncode != 0 or not os.path.exists(out):
-            print(run.stdout[-2000:], run.stderr[-6000:], file=sys.stderr, flush=True)
-            raise RuntimeError(T("Accent removal failed — see the log on the Setup page."))
-        return load_mono(out)
+    key = (spec["python"], root, not spec.get("fetch"))
+    if _seedvc and (_seedvc[0] != key or _seedvc[1].poll() is not None):
+        close_seedvc()
+    if not _seedvc:
+        script = os.path.join(root, "cns_serve.py")
+        with open(script, "w") as f:
+            f.write(_SERVE)
+        env = dict(os.environ, PYTORCH_ENABLE_MPS_FALLBACK="1")
+        if key[2]:  # only the installation may download Seed-VC's models
+            env["HF_HUB_OFFLINE"] = "1"
+        log = open(os.path.join(root, "serve.log"), "w+")
+        try:
+            run = subprocess.Popen([spec["python"], script, str(os.getpid())], cwd=os.path.join(root, "seed-vc"), env=env,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True)
+        except OSError:
+            log.close()
+            raise
+        _seedvc = (key, run, log)
+    return _seedvc
+
+
+def convert_voices(spec, waves, target, steps=25, passes=1, keep=False, note=None):
+    """Seed-VC v1 re-voices every wave with the voice of the `target` recording (up to 25 s of it). keep: the process
+    stays with its models for the next call, else it is closed at once. note(i, n): the status of the i-th wave."""
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=spec["dir"]) as tmp:
+        ref = os.path.join(tmp, "target.wav")
+        sources = []
+        for n, wave in enumerate(waves):
+            sources.append(os.path.join(tmp, "s%03d.wav" % n))
+            write_wav(sources[-1], wave)
+        write_wav(ref, cns_studio.best_part(sys.modules[__name__], load_mono(target)))
+        _, run, log = _seedvc_process(spec)
+        done = False
+        try:
+            try:
+                run.stdin.write(json.dumps({"sources": sources, "target": ref, "out": tmp, "steps": steps, "passes": passes}) + "\n")
+                run.stdin.flush()
+                for line in iter(run.stdout.readline, ""):
+                    if line.startswith("DONE"):
+                        done = True
+                        break
+                    if line.startswith("CNS "):
+                        i = int(line.split()[1])
+                        status(note(i, len(waves)) if note else T("Converting to your voice: {i} of {n}…", i=i, n=len(waves)))
+            except OSError:  # it died: its log says why
+                pass
+            out = [os.path.join(tmp, "done%03d.wav" % n) for n in range(len(waves))]
+            if not done or not all(os.path.exists(p) for p in out):
+                log.seek(0)
+                print(log.read()[-6000:], file=sys.stderr, flush=True)
+                raise RuntimeError(T("Accent removal failed — see the log on the Setup page."))
+            return [load_mono(p) for p in out]
+        finally:
+            if not (done and keep):
+                close_seedvc()
+
+
+def convert_voice(spec, audio, target):
+    """One recording, the way training and the installation convert: 50 steps, one pass."""
+    return convert_voices(spec, [audio], target, steps=50, passes=1)[0]
 
 
 # Held-out phrases a voice is judged on: never the phrases it learns on, so a better score is better speech, not a
@@ -1646,6 +1867,10 @@ def cmd_clone(req):
         write_wav(audio, wav)
         result["trimmed"] = audio
         ref_text = ""  # the old transcript no longer matches the shorter recording
+    cleaned = cns_studio.sample(sys.modules[__name__], req, audio, raw=req["audio"])
+    if cleaned:
+        result["studio"] = cleaned
+        wav = load_mono(audio)
     heard = None
     readings = _readings(req, wav) if auto and not ref_text and req.get("asr_path") else None
     if readings:
@@ -1674,6 +1899,7 @@ def cmd_clone(req):
     save_prompt(req["out"], tokens, ref_text)
     for stale in glob.glob(os.path.join(glob.escape(os.path.dirname(req["out"])), "adapted-*")):
         os.remove(stale)  # pronunciation learned from the previous sample
+    cns_accent.forget(os.path.dirname(os.path.abspath(req["out"])))  # and the narrator chosen for it
     result.update(path=req["out"], ref_text=ref_text, seconds=round(int(tokens.shape[0]) / 25.0, 2))
     _check_words(result, ref_text, language)
     if auto and language:
@@ -1751,7 +1977,7 @@ def stressed_syllable(wav, n, sr=SR):
 
 def _plain_word(w):
     w = unicodedata.normalize("NFC", w.lower()).replace(STRESS, "")
-    return re.sub(r"[^а-яіїєґ']", "", w.replace("’", "'").replace("ʼ", "'"))
+    return re.sub(r"[^а-яёіїєґ']", "", w.replace("’", "'").replace("ʼ", "'"))
 
 
 HAND_STRESS_WEIGHT = 3  # a word the user marked by hand counts as this many dictionary words in the judge
@@ -1795,6 +2021,64 @@ def stress_agreement(stt, wav, text):
     return hits / total if total else None
 
 
+def hand_stress(text):
+    """The words the person marked: [(index among the words, plain word, stressed syllable 1-based, syllables)]."""
+    out = []
+    words = [w for w in unicodedata.normalize("NFC", _TAG_RE.sub(" ", text)).split() if _plain_word(w)]
+    for i, w in enumerate(words):
+        plain = _plain_word(w)
+        n = sum(c in _VOWELS for c in plain)
+        if w.count(STRESS) == 1 and n > 1:
+            out.append((i, plain, sum(c in _VOWELS for c in _plain_word(w[: w.index(STRESS)])), n))
+    return out, len(words)
+
+
+def stressed_right(stt, wav, text, language):
+    """Share of the hand-marked words whose stress is heard where it was put, or None when there is nothing to judge.
+    A rare word Whisper spells its own way ("дуси" → "души") is found by its place in the phrase."""
+    marked, count = hand_stress(text)
+    if not marked:
+        return None
+    res = stt.generate(_resample_16k(wav), language=language, word_timestamps=True, temperature=0.0)
+    heard = [(_plain_word(w["word"]), float(w["start"]), float(w["end"])) for sg in (res.segments or []) for w in sg.get("words", [])]
+    heard = [h for h in heard if h[0]]
+    hits = total = 0
+    for i, plain, truth, n in marked:
+        same = [h for h in heard if h[0] == plain]
+        h = same[0] if same else heard[i] if len(heard) == count else None
+        if not h or sum(c in _VOWELS for c in h[0]) != n:
+            continue
+        a, b = max(0, int((h[1] - 0.02) * SR)), min(len(wav), int((h[2] + 0.02) * SR))
+        got = stressed_syllable(wav[a:b], n) if b - a > SR * 0.08 else 0
+        if got:
+            total += 1
+            hits += got == truth
+    return hits / total if total else None
+
+
+STRESS_TRIES = 3   # a phrase with a hand-placed stress is said this many times at most
+SQUEAK = 8.0       # semitones over the phrase's own middle: a word that squeaks as if in surprise
+SQUEAK_TRIES = 3   # such a phrase is said this many times at most, the calmest take is kept
+ROOM = 0.92        # an emotional phrase gets this much more time, or its last word was cut off at full voice
+OPEN_END = -18.0   # dB under the loud parts: a phrase that stops louder was cut off
+
+
+def squeak(wav, sr=SR):
+    """How far, in semitones, the voice leaps over the middle of the phrase for 40 ms or longer. A cloned voice copies
+    such a leap from its sample ("my VOICE!") into calm sentences."""
+    import numpy as np
+    f0 = track_f0(wav, sr, 0.01)
+    if (f0 > 0).sum() < 30:
+        return 0.0
+    high = np.where(f0 > 0, 12 * np.log2(np.maximum(f0, 1) / np.median(f0[f0 > 0])), -99.0)
+    return float(max(0.0, np.lib.stride_tricks.sliding_window_view(high, 4).min(axis=1).max()))
+
+
+def calm_text(text, language):
+    """Whether a leap of the pitch is a fault here: not in a question, a laugh or a language of tones."""
+    return "?" not in text and "[" not in text and (language or "")[:2] not in ("zh", "yu", "vi", "th", "lo", "my")
+
+
 def score_take(stt, take, text, language, me=None):
     """One number per take, higher is better: what Whisper hears (errors), how native it sounds in the language
     (Whisper's likelihood of the text — catches a Russian "и" in Ukrainian), how much it sounds like the person,
@@ -1831,20 +2115,20 @@ _GEN_KEYS = {"num_step": "num_steps", "guidance_scale": "guidance_scale", "t_shi
              "class_temperature": "class_temperature"}
 
 
-def _speak(tts, text, language, prompt, gen, speed=1.0, seed=None, pitch=0.0, melody=1.0):
+def _speak(tts, text, language, prompt, gen, speed=1.0, seed=None, pitch=0.0, melody=1.0, trim=True):
     import numpy as np
     from mlx_audio.tts.models.omnivoice.duration import RuleDurationEstimator
     mx = _mx()
     if seed is not None:
         mx.random.seed(seed)
     plain = text.replace(STRESS, "")  # the pace is estimated from the letters, not the marks
-    # No stress marks reach the model (STRESS_NOTATION = "none"): marks on every word turned a Ukrainian clone
-    # Russian-sounding (Whisper: P(ru) 0.21 → 0.43, errors 2.1 % → 4.7 %), and even hand-placed ones cost a native
-    # Ukrainian voice its clarity (errors 1.3 % → 2.9 %). Hand-placed marks pick the take instead (score_take).
-    text = encode_stress(text)
+    # No stress marks reach the model in Ukrainian: marks on every word turned a Ukrainian clone Russian-sounding
+    # (Whisper: P(ru) 0.21 → 0.43, errors 2.1 % → 4.7 %), and even hand-placed ones cost a native Ukrainian voice its
+    # clarity (errors 1.3 % → 2.9 %). Hand-placed marks pick the take instead (score_take, stressed_right).
+    text = stress_for_model(text, language)
     kw = dict(gen)
     # a pitch change is "speak slower, play faster" (see change_pitch): the model's own pace absorbs it
-    pace = _clamp((speed or 1.0) / 2 ** (pitch / 12.0), 0.55, 1.8)
+    pace = model_pace(speed, pitch)
     if prompt:
         kw.update(ref_tokens=prompt["tokens"], ref_text=prompt["ref_text"].replace(STRESS, ""))
         # speaking rate of this voice: estimate from the sample (upstream does the same)
@@ -1855,10 +2139,26 @@ def _speak(tts, text, language, prompt, gen, speed=1.0, seed=None, pitch=0.0, me
         kw["duration_s"] = max(0.6, RuleDurationEstimator().estimate_duration(plain, "Nice to meet you.", 25) * 1.15 / 25.0) / pace
     res = list(tts.generate(text=text, language=language or "None", **kw))
     audio = np.array(res[0].audio, dtype=np.float32)
-    return polish(scale_melody(change_pitch(audio, pitch), melody), pad=0.0)
+    return polish(scale_melody(change_pitch(audio, pitch), melody), pad=0.0, trim=trim)
+
+
+def _omni_narrator(req, language, text):
+    """The narrator for OmniVoice speech: a shipped one, else one OmniVoice designs by tags."""
+    spec = dict(req["model"], low_memory=bool(req.get("low_memory")))
+
+    def design(phrase, gender):
+        how = clean_instruct("%s, young adult, moderate pitch%s" % ("male" if gender == "m" else "female",
+                                                                  ", american accent" if language == "en" else ""), language)
+        return _speak(ensure_tts(spec), phrase, language, None, {"instruct": how}, seed=3, trim=False)
+
+    return cns_accent.narrator(sys.modules[__name__], req, language, text, design)
 
 
 def cmd_synth(req):
+    if req.get("engine") == "more":
+        return sys.modules["cns_more"].cmd_synth(req)
+    if req.get("engine") == "voxcpm2":
+        return sys.modules["cns_vox"].cmd_synth(req)
     import numpy as np
     text = (req.get("text") or "").strip()
     if not text:
@@ -1868,10 +2168,19 @@ def cmd_synth(req):
     if language in ("auto", "None"):
         language = None
     if language in ("uk", "ukrainian"):
-        text = prepare_uk_text(text) if p.get("prepare_text", True) else fix_russian_letters(text)
+        text = map_speech(text, prepare_uk_text if p.get("prepare_text", True) else fix_russian_letters)
     if p.get("normalize_text", True):
-        text = numbers_to_words(text, language)
+        text = map_speech(text, lambda t: numbers_to_words(t, language))
     voice = req.get("voice") or None
+    card = None
+    if not voice and req.get("design") and req.get("vox_model") and "cns_vox" in sys.modules:
+        # "No cloning" with a description: a designed voice (VoxCPM2 makes it once) is cloned like a recording
+        card = sys.modules["cns_vox"].card_for(req, language)
+        voice = {"audio": card["audio"], "ref_text": card["text"], "prompt": card["audio"][: -len("wav")] + "npz"}
+        req = dict(req, voice=voice, studio=False)
+    if voice:
+        voice = cns_studio.voice(sys.modules[__name__], req, voice)
+        req = dict(req, voice=voice)
     fx = resolve_style(p.get("style"))
     gen = {v: p[k] for k, v in _GEN_KEYS.items() if p.get(k) is not None}
     instruct = None if voice else clean_instruct(p.get("instruct"), language)  # with a clone the sample decides
@@ -1884,34 +2193,159 @@ def cmd_synth(req):
     t0 = time.time()
 
     steps = int(gen.get("num_steps", 32))
-    segments = split_segments(text)
+    # emotion tags in the text, or a mood that only a sample can carry (req["emotion"]: the page's choice)
+    default = req.get("emotion") or None
+    words = " ".join((req.get("emotion_words") or "").split())
+    if default == "words" and not words or voice and voice.get("mood"):
+        default = None
+    if default or cns_emotion.has(text):
+        segments, gaps, lead, tail, moods = cns_emotion.plan(plan_speech, text, default=default)
+    else:
+        segments, gaps, lead, tail = plan_speech(text)
+        moods = [None] * len(segments)
+    if not segments:
+        raise ValueError(T("The text is empty"))
     improve = req.get("improve") or None
     rounds = max(1, int(improve.get("attempts", 3))) if improve else 1
     good = float(improve.get("threshold", 0.08)) if improve else 1.0
-    adapted = ensure_adapted(req, language, text) if voice else None
+    me = sample_print(voice) if voice else None
+    cast = None
+    if cns_accent.wanted(req, language):
+        cast = _omni_narrator(req, language, cns_pause.strip(text))
+    adapted = ensure_adapted(req, language, cns_pause.strip(text)) if voice and not cast and not voice.get("mood") else None
+    asked = list(dict.fromkeys(m for m in moods if m))
+    samples, lacking, narrated = {}, {}, {}
+    if asked and not voice:
+        lacking = dict.fromkeys(asked, "voice")
+    elif asked and not cast:
+        samples, lacking = cns_emotion.samples(sys.modules[__name__], req, voice, asked, words, language, low_memory)
+    elif asked and req.get("vox_model") and "cns_vox" in sys.modules:
+        narrated = {i: m for i, m in enumerate(moods) if m}   # another language: VoxCPM2 reads as the narrator, with the emotion
+    elif asked:
+        lacking = dict.fromkeys(asked, "voxcpm2")
+    emoted = {i for i, m in enumerate(moods) if m in samples} | set(narrated)
+    narrator_name = cast and cast["name"]
+    if cast and not narrated and not voice.get("mood") and (voice.get("ref_text") or "").strip():
+        def build(audio, words_of_it, path):
+            save_prompt(path, build_prompt(ensure_tts(dict(req["model"], low_memory=low_memory)), audio, words_of_it), words_of_it)
+        adapted = cns_accent.bridge(sys.modules[__name__], req, language, cast, lambda: (unload_tts(), vox_unload()), build)
+        cast = None   # from here on it is ordinary cloning, of a sample that has no accent
+    plain = resolve_style(None)
 
     base_seed = seed if seed is not None else int(time.time()) % 100000
     report = None
-    n_takes = rounds  # with auto-improve every phrase is spoken this many times and the best take is kept
-    speak_share = 0.75 if improve else 1.0
+    # with auto-improve every phrase is spoken this many times and the best take is kept
+    n_takes = (2 if improve else 1) if cast else rounds
+    speak_share = 0.75 if improve else 0.6 if cast else 1.0
     candidates = [[] for _ in segments]
-    tts = ensure_tts(dict(req["model"], low_memory=low_memory))
-    prompt = load_prompt({"prompt": adapted} if adapted else voice, tts) if voice else None
+    # a mood in another language: VoxCPM2, when downloaded, reads the narrator in that mood
+    acted = bool(cast and voice.get("mood") and not any(moods) and req.get("vox_model") and "cns_vox" in sys.modules)
+    if acted:
+        try:
+            said = sys.modules["cns_vox"].narrator_takes(req["vox_model"], cast, voice["mood"], [s for s, _ in segments], base_seed, low_memory)
+        except Exception:  # VoxCPM2 did not load or speak: the narrator reads plainly
+            traceback.print_exc(file=sys.stderr)
+            acted = False
+    if acted:
+        for i, wav in enumerate(said):
+            candidates[i].append({"audio": polish(wav, pad=0.0, trim=False), "cer": 0.0, "heard": None})
+        n_takes = 1
+    if acted:
+        narrated, emoted = {}, set()
+    tts = None if acted or len(narrated) == len(segments) else ensure_tts(dict(req["model"], low_memory=low_memory))
+    if tts is None:
+        prompt = None
+    elif cast:
+        prompt = {"tokens": build_prompt(tts, cast["wav"], cast["text"]), "ref_text": cast["text"]}
+    else:
+        prompt = (load_prompt({"prompt": adapted}, tts) if adapted else whole_prompt(voice, language, tts)) if voice else None
+    prompts = [load_prompt(samples[m], tts) if m in samples else prompt for m in moods]
+    # a phrase with its own emotion takes its tone from the sample: the mood sliders are not laid on top
+    tones = [(plain["pitch"], plain["melody"]) if i in emoted else (fx["pitch"], fx["melody"]) for i in range(len(segments))]
     total = len(segments) * n_takes
-    for k in range(n_takes):
+    # the ordinary voice in its own way of speaking: a mood has a sample of its own, where a leap may be wanted
+    even = bool(voice) and not cast and not improve and fx["melody"] <= 1.05 and os.path.basename(os.path.dirname(voice.get("audio") or "")) != "moods"
+    for k in range(0 if acted else n_takes):
         for i, (seg, _) in enumerate(segments):
+            if i in narrated:
+                continue
             done = k * len(segments) + i
             _progress_window(speak_share * done / total, speak_share / total, steps)
             label = T("Phrase {i} of {n}", i=i + 1, n=len(segments)) + (T(" · take {a} of {b}", a=k + 1, b=n_takes) if n_takes > 1 else "")
             status(label + T(": speaking…"))
-            s = base_seed + i * 101 + k * 7919 if (improve or seed is not None) else None
-            wav = _speak(tts, seg, language, prompt, gen, speed, s, fx["pitch"], fx["melody"])
+            s = base_seed + i * 101 + k * 7919 if (improve or cast or seed is not None) else None
+            wav = _speak(tts, seg, language, prompts[i], gen, speed * (ROOM if i in emoted else 1), s, *tones[i], **({"trim": False} if cast else {}))  # its edges stay whole for Seed-VC
+            if voice and not cast and i not in emoted:
+                wav = cns_studio.tidy_end(wav, SR)[0]
+            if i in emoted:
+                # room at the end for the last word to die away; a phrase that stops at full voice is said again
+                wav, end = cns_studio.tidy_end(wav, SR)
+                for again in range(1, SQUEAK_TRIES):
+                    if end < OPEN_END:
+                        break
+                    other, its = cns_studio.tidy_end(_speak(tts, seg, language, prompts[i], gen, speed * ROOM, base_seed + i * 101 + again * 7919, *tones[i]), SR)
+                    if its < end:
+                        wav, end = other, its
+            if even and not moods[i] and calm_text(seg, language):
+                leap = squeak(wav)
+                for again in range(1, SQUEAK_TRIES):
+                    if leap < SQUEAK:
+                        break
+                    other = _speak(tts, seg, language, prompts[i], gen, speed, base_seed + i * 101 + again * 7919, *tones[i])
+                    if squeak(other) < leap:
+                        wav, leap = other, squeak(other)
             candidates[i].append({"audio": wav, "cer": 0.0, "heard": None})
-    if improve:
+    for emotion in dict.fromkeys(narrated.values()):
+        at = [i for i, m in narrated.items() if m == emotion]
+        try:
+            said = sys.modules["cns_vox"].narrator_takes(req["vox_model"], cast, emotion, [segments[i][0] for i in at],
+                                                         base_seed, low_memory, words if emotion == "words" else None)
+        except Exception:  # VoxCPM2 did not load or speak: the narrator reads plainly
+            traceback.print_exc(file=sys.stderr)
+            vox_unload()
+            tts = ensure_tts(dict(req["model"], low_memory=low_memory))
+            plain_prompt = {"tokens": build_prompt(tts, cast["wav"], cast["text"]), "ref_text": cast["text"]}
+            said = [_speak(tts, segments[i][0], language, plain_prompt, gen, speed, base_seed + i * 101, fx["pitch"], fx["melody"], trim=False)
+                    for i in at]
+            lacking[emotion] = "failed"
+            emoted -= set(at)
+            narrated = {i: m for i, m in narrated.items() if i not in at}
+        for i, wav in zip(at, said):
+            candidates[i] = [{"audio": polish(wav, pad=0.0, trim=False) if i in narrated else wav, "cer": 0.0, "heard": None,
+                              "acted": i in narrated} for _ in range(n_takes)]
+    if cast:
+        flat = [c for takes_of in candidates for c in takes_of]
+        for c, wav in zip(flat, cns_accent.convert(sys.modules[__name__], req, [c["audio"] for c in flat],
+                                                   lambda: (unload_tts(), vox_unload()), language, n_takes)):
+            c["audio"] = wav
+    if not cast and not improve and req.get("asr_path") and any(hand_stress(s)[0] for s, _ in segments):
+        # a stress placed by hand: listen, and say the phrase again when it fell elsewhere
+        status(T("Checking the stress you placed…"))
+        stt = ensure_stt(req["asr_path"], low_memory, req.get("asr_bits") or 8)
+        for i, (seg, _) in enumerate(segments):
+            c = candidates[i][0]
+            c["score"] = stressed_right(stt, c["audio"], seg, language)
+            for k in range(1, STRESS_TRIES):
+                if c["score"] is None or max(x["score"] or 0 for x in candidates[i]) >= 1:
+                    break
+                wav = _speak(tts, seg, language, prompts[i], gen, speed, base_seed + i * 101 + k * 7919, *tones[i])
+                candidates[i].append({"audio": wav, "cer": 0.0, "heard": None, "score": stressed_right(stt, wav, seg, language)})
+            for x in candidates[i]:
+                x["score"] = x["score"] or 0.0
+        if low_memory:
+            unload_stt()
+    if cast and improve:
+        status(T("Choosing the best take of each phrase…"))
+        stt = ensure_stt(improve.get("asr_path"), low_memory, req.get("asr_bits") or 8)
+        for i, (seg, _) in enumerate(segments):
+            emit("progress", value=min(0.99, 0.85 + 0.14 * i / len(segments)))
+            cns_accent.judge(sys.modules[__name__], req, language, seg, candidates[i], stt, me)
+        if low_memory:
+            unload_stt()
+    elif improve:
         # 2) judge every take at once (on 8 GB Macs the synthesizer is unloaded while Whisper runs)
         status(T("Choosing the best take of each phrase…"))
         stt = ensure_stt(improve.get("asr_path"), low_memory, req.get("asr_bits") or 8)
-        me = sample_print(voice) if voice else None
         for i, (seg, _) in enumerate(segments):
             emit("progress", value=min(0.99, speak_share + (1 - speak_share) * i / len(segments)))
             for c in candidates[i]:
@@ -1919,14 +2353,37 @@ def cmd_synth(req):
         if low_memory:
             unload_stt()
     takes = [max(c, key=lambda t: t.get("score", 0.0)) for c in candidates]
+    # what the model was not asked for (see model_pace); after the choice, so that Whisper judges unstretched takes
+    rest = speed / 2 ** (fx["pitch"] / 12.0) / model_pace(speed, fx["pitch"])
+    if acted:  # VoxCPM2 takes neither speed nor pitch: both are applied to the sound
+        rest = speed
+        if abs(fx["pitch"]) > 0.05:
+            import cns_formant
+            for t in takes:
+                t["audio"] = cns_formant.pitch_shift(t["audio"], SR, fx["pitch"], preserve_formants=False)
+    for i, t in enumerate(takes):
+        own = speed if t.get("acted") else speed / 2 ** (tones[i][0] / 12.0) / model_pace(speed, tones[i][0]) if i in emoted else rest
+        t["audio"] = sys.modules["cns_vox"]._change_speed(t["audio"], SR, own).astype(np.float32)
     pieces = []
     for i, (seg, para_end) in enumerate(segments):
-        pieces.append(takes[i]["audio"])
-        if i < len(segments) - 1:
-            pieces.append(np.zeros(int(SR * (0.45 if para_end else 0.18) * fx["pause_mul"]), dtype=np.float32))
-    silence = np.zeros(int(SR * 0.1), dtype=np.float32)
-    voiced = core.run_post_synth(shape_voice(np.concatenate(pieces), fx), SR, req)  # effect chain etc.
-    audio = np.concatenate([silence, voiced, silence])
+        last = i == len(segments) - 1
+        # a converted take keeps its soft edges (cns_accent.soft): the pause is shortened by them instead
+        piece = cns_studio.clean_edges(takes[i]["audio"] if cast else trim_edge(
+            takes[i]["audio"], SR, head=bool(lead if i == 0 else i - 1 in gaps), tail=bool(tail if last else i in gaps)), SR)
+        pieces.append(piece)
+        if not last:
+            gap = gaps[i] if i in gaps else (0.45 if para_end else 0.18) * fx["pause_mul"]
+            if cast:
+                gap = max(0.0, gap - cns_accent.EDGES)
+            pieces.append(np.zeros(int(SR * gap), dtype=np.float32))
+    spoken, sr = np.concatenate(pieces), SR
+    if voice:  # before the person's own sliders and effects
+        spoken, sr = cns_studio.finish(sys.modules[__name__], req, spoken, sr)
+    voiced = core.run_post_synth(shape_voice(spoken, fx, sr), sr, req)  # effect chain etc.
+    audio = np.concatenate([np.zeros(int(sr * (lead or 0.1)), dtype=np.float32), voiced,
+                            np.zeros(int(sr * (tail or 0.1)), dtype=np.float32)])
+    audio = cns_loudness.apply(audio, sr, req)
+    audio = cns_studio.clean_edges(audio, sr)
     if improve:
         weight = sum(len(s) for s, _ in segments) or 1
         clarity = 1.0 - sum(takes[i]["cer"] * len(segments[i][0]) for i in range(len(segments))) / weight
@@ -1936,25 +2393,29 @@ def cmd_synth(req):
         judged = [t["stress"] for t in takes if t.get("stress") is not None]
         if judged:
             report["stress"] = round(sum(judged) / len(judged), 3)
-    duration = write_wav(req["out"], audio)
+    duration = write_wav(req["out"], audio, sr)
     emit("progress", value=1.0)
     report_memory()
     result = {"path": req["out"], "seconds": round(duration, 2), "elapsed": round(time.time() - t0, 1),
-              "sample_rate": SR, "text": text, "adapted": bool(adapted)}
+              "sample_rate": sr, "text": text, "adapted": bool(adapted or cast),
+              "accent": {"method": "native" if narrator_name else "own" if adapted else "none", "narrator": narrator_name}}
     if report:
         result.update(report)
+    if lacking:
+        result["emotionHint"] = cns_emotion.hint(sys.modules[__name__], lacking)
+    if card:
+        result["designedId"] = card["id"]
     if voice and p.get("likeness", True):
-        me = sample_print(voice)
         if me is not None:
             try:
-                result["likeness"] = round(likeness(voice_print(audio), me), 3)
+                result["likeness"] = round(likeness(voice_print(core.resample(audio, sr, SR)), me), 3)
             except Exception:
                 traceback.print_exc(file=sys.stderr)
     return result
 def cmd_prepare(req):
     """Preview what the text will sound like after preparation."""
     lang = req.get("language") or "uk"
-    return {"text": _spoken(req.get("text") or "", lang)}
+    return {"text": map_speech(req.get("text") or "", lambda t: _spoken(t, lang))}
 
 
 # --------------------------------------------------------------------------
@@ -2030,6 +2491,8 @@ def cmd_enhance(req):
 
 
 def cmd_unload(req):
+    close_seedvc()
+    vox_unload()
     unload_tts()
     unload_stt()
     return {}
@@ -2102,7 +2565,7 @@ def _install_accent(req):
     emit("progress", value=0.65)
     warmup = os.path.join(root, "warmup.wav")  # the first conversion only has to make Seed-VC fetch its models
     write_wav(warmup, (np.random.default_rng(0).standard_normal(SR) * 0.01).astype(np.float32))
-    convert_voice({"python": python, "dir": root}, load_mono(warmup), warmup)
+    convert_voice({"python": python, "dir": root, "fetch": True}, load_mono(warmup), warmup)
     os.remove(warmup)
     with open(os.path.join(root, "ready"), "w") as f:
         f.write(SEEDVC_URL + "\n")
@@ -2169,12 +2632,21 @@ def cmd_mine_moods(req):
     return res
 
 
+def spoken_file(req):
+    """cmd_synth, and the voice's name and the text written into the file as its artist and track."""
+    result = cmd_synth(req)
+    if result and result.get("path"):
+        engine = {"voxcpm2": "VoxCPM2", "more": (req.get("model") or {}).get("id")}.get(req.get("engine")) or "OmniVoice"
+        cns_tags.write(result["path"], req.get("text") or "", cns_tags.voice_name(req.get("voice")) or engine)
+    return result
+
+
 COMMANDS = {
     "hello": cmd_hello,
     "mine_moods": cmd_mine_moods,
     "transcribe": cmd_transcribe,
     "clone": cmd_clone,
-    "synth": cmd_synth,
+    "synth": spoken_file,
     "prepare": cmd_prepare,
     "analyze": cmd_analyze,
     "enhance": cmd_enhance,
@@ -2182,8 +2654,11 @@ COMMANDS = {
     "install_accent": cmd_install_accent,
     "train_voice": cmd_train_voice,
 }
-core.bind(emit=emit, status=status, free=lambda: (unload_tts(), unload_stt()))
+core.bind(emit=emit, status=status, free=lambda: (unload_tts(), unload_stt(), vox_unload(), close_seedvc()))
 core.load_modules(COMMANDS)
+for _name in ("cns_vox", "cns_more", "cns_subtitles", "cns_dataset", "cns_vox_train"):  # these work with the models of this file
+    if _name in sys.modules and __name__ in sys.modules:
+        sys.modules[_name].bind(sys.modules[__name__])
 
 
 def main():

@@ -1,24 +1,77 @@
 // The window: sidebar, pages, theme.
-import { L, S, active, act, badge, connect, div, fill, fire, h, icon, menu, model, nav, on, set, toast } from './core.js';
-import { page as synth } from './pages/synth.js';
+import { L, Live, S, active, act, badge, connect, dialog, div, fill, fire, h, hasSound, icon, menu, model, nav, on, p, set, toast, toggleSound } from './core.js';
+import { commands, page as synth } from './pages/synth.js';
 import { page as voices } from './pages/voices.js';
 import { page as tools, separator } from './pages/tools.js';
 import { page as models, setup } from './pages/models.js';
 import { page as training } from './pages/training.js';
-import { api, jobs, privacy, settings } from './pages/system.js';
+import { api, jobs, log, privacy, settings } from './pages/system.js';
 import { blender, convert } from './pages/convert.js';
 import { page as realtime } from './pages/realtime.js';
 import { page as plugins } from './pages/plugins.js';
 
-const GROUPS = [
-  ['VOICE', [['synth', 'Speech', 'audio-lines', synth], ['voices', 'Voices', 'speech', voices],
-    ['convert', 'Convert', 'refresh-cw', convert], ['realtime', 'Realtime', 'radio', realtime]]],
+const GROUPS = [   // the same order as OVPageRegistry.m on a Mac
+  ['VOICE', [['synth', 'Speech', 'audio-lines', synth], ['voices', 'Voices', 'speech', voices], ['realtime', 'Realtime', 'radio', realtime]]],
+  ['RECORDINGS', [['convert', 'Convert', 'refresh-cw', convert], ['separator', 'Separation', 'activity', separator], ['tools', 'Audio Tools', 'sliders-horizontal', tools]]],
   ['MODELS & TRAINING', [['models', 'Models', 'package', models], ['training', 'Training', 'graduation-cap', training], ['blender', 'Voice Blender', 'layers', blender]]],
-  ['TOOLS', [['tools', 'Audio Tools', 'sliders-horizontal', tools], ['separator', 'Separation', 'activity', separator]]],
-  ['SYSTEM', [['jobs', 'Jobs', 'history', jobs], ['api', 'API & Bridge', 'code-xml', api], ['plugins', 'Plugins', 'puzzle', plugins],
-    ['privacy', 'Data & Privacy', 'hand', privacy], ['settings', 'Settings', 'settings', settings], ['setup', 'Setup', 'list-checks', setup]]],
+  ['SYSTEM', [['jobs', 'Jobs', 'history', jobs], ['settings', 'Settings', 'settings', settings], ['privacy', 'Data & Privacy', 'hand', privacy], ['api', 'API & Bridge', 'code-xml', api], ['plugins', 'Plugins', 'puzzle', plugins], ['setup', 'Setup', 'list-checks', setup]]],
 ];
-const PAGES = Object.fromEntries(GROUPS.flatMap(g => g[1]).map(x => [x[0], x]));
+const ORDER = GROUPS.flatMap(g => g[1]).map(x => x[0]);
+const PAGES = Object.fromEntries([...GROUPS.flatMap(g => g[1]), ['log', 'Log', 'list', log]].map(x => [x[0], x]));   // the log is not in the sidebar
+const keys = id => id === 'settings' ? 'Ctrl+,' : ORDER.indexOf(id) < 9 ? 'Ctrl+' + (ORDER.indexOf(id) + 1) : '';
+
+// Ctrl+1…9 go to the first nine sidebar pages, Ctrl+, to Settings (as ⌘ does on a Mac). By the key, not the letter: any layout.
+addEventListener('keydown', e => {
+  if (!e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || document.querySelector('dialog[open]')) return;
+  const n = /^(?:Digit|Numpad)([1-9])$/.exec(e.code), id = e.code === 'Comma' ? 'settings' : n && ORDER[n[1] - 1];
+  if (!id) return;
+  e.preventDefault();
+  nav(id);
+});
+
+// The commands of the Mac's menu (Sources/main.m): Ctrl for ⌘, by the key, so any layout works. None under a dialog.
+const PAGE_KEYS = { Enter: 'speak', NumpadEnter: 'speak', Period: 'stop', KeyS: 'save', KeyE: 'subtitles' };
+addEventListener('keydown', e => {
+  const dialogOpen = !!document.querySelector('dialog[open]'), page = commands?.onScreen() ? commands : null;
+  if (e.code === 'Space' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {   // the player, outside texts and controls
+    const to = e.target.closest?.('input, textarea, select, button, a, summary, [contenteditable], [role]:not(canvas.wave)');
+    if (to || dialogOpen || e.repeat || e.defaultPrevented || document.querySelector('.pop') || Live.playing()) return;
+    if (hasSound()) toggleSound(); else if (!page?.playShown()) return;
+    return e.preventDefault();
+  }
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey) return;
+  if (e.altKey) {   // Ctrl+Alt+L: the log. AltGr is Ctrl+Alt to the system and types a letter
+    if (e.code === 'KeyL' && !dialogOpen && !e.getModifierState('AltGraph')) { e.preventDefault(); nav('log'); }
+    return;
+  }
+  const command = PAGE_KEYS[e.code];
+  if (command) {
+    if (command !== 'speak') e.preventDefault();   // never the browser's own Save or search
+    if (!dialogOpen && page && !e.repeat) { e.preventDefault(); page[command](); }
+  } else if (e.code === 'KeyF') {
+    const field = document.querySelector('#main [data-search]');
+    if (!field) return;
+    e.preventDefault();
+    if (!dialogOpen) { field.scrollIntoView({ block: 'center' }); field.focus(); }
+  }
+});
+
+// the system's notice comes only while the window is not in front
+const focus = () => act('window.focus', { active: !document.hidden && document.hasFocus() });
+for (const e of ['focus', 'blur']) addEventListener(e, focus);
+document.addEventListener('visibilitychange', focus);
+addEventListener('pagehide', () => fetch('/api/call', { method: 'POST', keepalive: true, headers: { 'X-CNS': '1' }, body: JSON.stringify({ op: 'window.focus', active: false }) }));
+
+/** The window was closed while tasks run or the local API is on. */
+let closing = false;
+on('closing', null, async ({ tasks, api }) => {
+  if (closing) return;
+  closing = true;
+  const answer = await dialog(L('Quit Clone’n’Speak?'), [tasks > 0 && p('', L('%d tasks are running. If you quit now, they are stopped.', tasks)), api && p('', L('The local API is on. Other apps can use it only while Clone’n’Speak runs.'))].filter(Boolean),
+    [[L('Cancel'), null], [L('Quit'), 'quit', 'bad'], [L('Keep working minimized'), 'keep', 'cta']]);
+  closing = false;
+  if (answer) act(answer === 'quit' ? 'window.quit' : 'window.minimize');
+});
 
 const dark = matchMedia('(prefers-color-scheme: dark)');
 function theme() {
@@ -34,7 +87,7 @@ function sidebar() {
   const side = document.getElementById('side'), lamp = h('span.lamp'), state = h('span'), detail = div(), own = h('i.own'), other = h('i');
   const themeBtn = h('button.theme', { type: 'button', onclick: async () => { await set({ theme: document.documentElement.dataset.mode === 'dark' ? 'light' : 'dark' }); theme(); foot(); } });
   const buttons = {};
-  const pages = h('div.pages', null, GROUPS.map(([title, items]) => [h('h3', null, L(title)), items.map(([id, t, ic]) => (buttons[id] = h('button', { type: 'button', onclick: () => nav(id) }, icon(ic, 17), h('span.ell', null, L(t)), id === 'realtime' && h('i.dot.live', { style: 'display: none' }), id === 'jobs' && h('i.dot', { style: 'display: none' }))))]));
+  const pages = h('div.pages', null, GROUPS.map(([title, items]) => [h('h3', null, L(title)), items.map(([id, t, ic]) => (buttons[id] = h('button', { type: 'button', title: L(t) + (keys(id) && ' (' + keys(id) + ')'), onclick: () => nav(id) }, icon(ic, 17), h('span.ell', null, L(t)), id === 'realtime' && h('i.dot.live', { style: 'display: none' }), id === 'jobs' && h('i.dot', { style: 'display: none' }))))]));
   fill(side, h('div.brand', { title: L('voice cloning · 600+ languages') }, h('img', { src: 'icon.png', alt: '' }), "Clone'n'Speak", h('span.badge', null, 'v' + S.version)), pages,
     h('div.foot', null, h('div.line', null, lamp, state, themeBtn), detail, h('div.meter', { title: L('Video memory: the speech engine (blue), other apps (gray), free') }, own, other)));
   let hw = {};
@@ -72,7 +125,9 @@ function sidebar() {
     document.title = L(PAGES[id][1]) + " — Clone'n'Speak";
   };
   addEventListener('hashchange', show);
+  on('go', null, page => { location.hash = page; });   // a click on a system notice
   dark.addEventListener('change', () => { theme(); side.foot(); });
   on('retheme', null, () => { theme(); side.foot(); });
   show();
+  focus();
 })();

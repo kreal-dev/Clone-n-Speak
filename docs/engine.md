@@ -33,11 +33,10 @@ The app shows the engine's memory and the free memory live, and on Macs with les
   - *Transcript check*: Whisper listens to the sample and warns when your transcript doesn't match it —
     the most common reason for a bad clone.
   - *Instant preview*: the new voice says a short phrase right after cloning.
-- **Accent removal across languages**: record the sample in Russian, speak Ukrainian (or any other pair). A cloned
-  voice normally keeps the accent of its sample's language; the app lets the voice say two short phrases in the new
-  language three times each, scores the takes by how much they sound like you (a speaker-verification model) and how
-  native they sound (Whisper), and uses the two best as the voice's sample for that language from then on.
-  [How it was measured ↓](#accent-removal)
+- **Accent removal across languages**: record the sample in Russian, speak English (or any other pair). A cloned
+  voice keeps the accent of its sample's language, so with the optional Seed-VC download the app joins your recording with
+  native speech in your timbre, once per language, and speaks from that. Nothing to train or choose.
+  [How it works ↓](#accent-removal)
 - **Pronunciation training** (Speech page, *Train…* next to the voice): teaches a voice clean pronunciation in a
   language — a Russian voice speaking Ukrainian or English, or an English sample read with an accent — round by round,
   showing two numbers for every round: pronunciation (how native Whisper finds it) and likeness to the original sample.
@@ -59,7 +58,7 @@ The app shows the engine's memory and the free memory live, and on Macs with les
   sent to the model: marks in the text make Ukrainian sound Russian ([measured below](#stress)).
 - **Sample checks for Ukrainian**: Whisper can't tell accented Ukrainian from Russian, so the app makes both readings;
   Whisper's likelihood of each settles clean speech by itself, and only an accented sample is shown for a choice; an
-  accented sample also learns clean pronunciation in its own language (accent removal, once per voice); words of the transcript that aren't in the Ukrainian dictionary (misheard ones) are highlighted;
+  accented sample also goes through accent removal in its own language; words of the transcript that aren't in the Ukrainian dictionary (misheard ones) are highlighted;
   Russian letters typed into Ukrainian text (`оксамыт`) are fixed.
 - **Ukrainian text preparation**: years (`у 2025 р.` → *у дві тисячі двадцять п'ятому році*), numbers with units in the
   right grammatical form (`21 грн` → *двадцять одна гривня*), abbreviations, apostrophes.
@@ -75,8 +74,8 @@ The app shows the engine's memory and the free memory live, and on Macs with les
 ## Tips for a great clone
 
 1. **A sample in the language you will synthesize is still the best start.** For another language *accent removal*
-   (on by default, under the sliders button) makes the first phrase take about two minutes longer while the voice
-   learns the language. On the Voices page you can listen to what it learned on.
+   (*Remove accent* under the voice, on by default) needs the Seed-VC download; the first phrase in a new language takes
+   about half a minute longer.
    **Your own accent carries over too**: a clone copies how the sample is spoken, so Ukrainian read with a Russian
    accent stays accented. For the cleanest Ukrainian, record the sample as a native speaker would read it.
 2. 5–10 seconds of natural speech from one person, in a quiet room, without music or echo. Aim for a quality score of 80+.
@@ -84,7 +83,8 @@ The app shows the engine's memory and the free memory live, and on Macs with les
    check it for you.
 4. Noisy recording? Press **Improve sample**, then re-clone.
 5. For long texts turn on **✨ Auto-improve**; rewrite phrases it reports as unclear (expand abbreviations, add commas).
-6. **The mood of a clone comes from its sample**: OmniVoice has no emotion switch. Record the sample the way the result
+6. **The mood of a clone comes from its sample**: OmniVoice has no emotion switch. Record a sample for each mood, or put a
+   tag such as `[angry]` before a phrase: the app makes a sample of that emotion once (see *Emotions* below). Record the sample the way the result
    should feel, then shape it with the style sliders — they change the melody, pace, pitch and tone, not the acting.
 7. Want a different accent or a narrow domain? Train a LoRA adapter on a rented NVIDIA GPU with the
    [official recipe](https://github.com/k2-fsa/OmniVoice/blob/master/docs/lora_finetuning.md) and add the folder in
@@ -104,7 +104,7 @@ AppKit UI (Objective-C) ──JSON lines──▶ worker.py (Python, one long-li
 
 ## Voice style
 
-OmniVoice exposes speed, sampling temperature and guidance — and no emotion or intonation control. Measured on the
+OmniVoice exposes speed, sampling temperature and guidance — and no emotion or intonation control (emotions come from samples). Measured on the
 installed model, guidance and temperature do not move the pitch range at all, so the style sliders work on the
 finished take instead:
 
@@ -112,6 +112,7 @@ finished take instead:
 |---|---|
 | Intonation | the pitch melody is narrowed or widened by replaying the take at a gently varying rate (no vocoder) |
 | Pitch | the model speaks slower or faster and the take is resampled back: pitch and timbre shift, length stays |
+| Speed | the model reads at 0.8–1.25 of its pace; beyond that, where it drops words, the rest is a phase-vocoder time stretch. No mood reaches the stretch |
 | Tone | tilt EQ: low shelf against high shelf, loudness kept |
 | Energy | pace, pauses, melody, presence and a light compressor together |
 | Mood | a preset of the above |
@@ -119,21 +120,55 @@ finished take instead:
 
 ## Accent removal
 
-Cross-lingual cloning keeps the accent of the sample's language: the model continues the way its prompt sounds
-(the OmniVoice authors say the same). The app turns the cross-lingual case into a same-language one: the cloned voice
-says two phrases in the target language three times each; every take is scored by likeness to the real sample
-(ECAPA speaker embeddings) and by Whisper (teacher-forced log-probability of the text, character error rate); the
-two best takes together become the prompt for that language (`adapted-<lang>.npz` in the voice's folder, built once).
+A cloned voice keeps the accent of its sample's language: the model continues the way its prompt sounds (the OmniVoice
+authors say the same). When the text is in another language (or the sample itself was found accented), *Remove accent* is
+on and Seed-VC is installed, a native narrator helps. The narrators ship with the app (`Sources/narrators`: English,
+German, Spanish, French, Italian, Portuguese, Polish, Dutch, Czech, Russian, Ukrainian, a man and a woman each where one
+came out well; made by `tools/narrators.py`; designed voices, no living person). For any other language OmniVoice designs
+one by tags, once per voice.
 
-Measured on a Russian sample speaking five Ukrainian sentences (likeness: ECAPA cosine to the sample, 1 = same
-voice, different people ≈ 0.1–0.4):
+**OmniVoice, ordinary speech: a bridge sample.** Once per voice and language Seed-VC gives the narrator's own recording
+the person's timbre, and the person's real recording is put after it. OmniVoice clones that sample and speaks every phrase
+itself. The sample is kept next to the voice (`bridge-<language>`) and is made anew when the recording changes. Measured
+on one Russian voice speaking English, four hard sentences, one take each (Whisper errors 0 % in both rows):
 
-| Prompt | Whisper errors | Likeness |
+| Spoken from | Likeness | Pronunciation |
 |---|---|---|
-| original Russian sample | 5.7 % | 0.81 |
-| one take, picked by pronunciation only | 5.2 % | 0.78 |
-| one take, picked by likeness | 4.1 % | 0.79 |
-| **two best takes (current)** | **2.6 %** | 0.78–0.82 |
+| the person's own recording | 0.68 | 47 % |
+| the bridge sample | 0.61 | 59 % |
+
+**Moods and VoxCPM2: phrase by phrase.** The narrator reads the text with the chosen engine, and Seed-VC converts
+the reading to the person's voice, one pass of 25 steps, after the speech model and Whisper have been unloaded. Readings
+and results keep 0.2 s beyond the last word and fade, so words are not cut off. With *Auto-improve* two takes are read and
+Whisper plus the speaker model keep the better one. On the same voice this way gave a likeness of 0.45–0.58.
+
+Without Seed-VC nothing is learned or converted: the voice's own sample speaks (a language trained with *Train…* uses
+the trained sample). Seed-VC's process stays loaded between requests on Macs with more than 16 GB.
+
+## Emotions
+
+VoxCPM2 is told an emotion in words, `(angry)text`, beside the person's recording: its authors' own way. OmniVoice can't be told
+one, it speaks the way its sample does, so it gets a sample of the emotion, kept in the voice's *moods* folder:
+
+1. The person's own recording of that mood, when there is one of 3 seconds or more: OmniVoice asks for 3–10.
+   Recordings of 2.5 s came out 0.49–0.51 like the person, samples made as in 2 came out 0.62–0.69.
+2. Otherwise VoxCPM2 reads one phrase with the emotion in the person's voice, once per voice and emotion. OmniVoice then needs
+   VoxCPM2 downloaded; without it the phrase is spoken plainly and the app says so.
+
+A model reads every take anew: the same angry phrase of one voice came out 0.54 and 0.64 like the person. So several takes are
+made, four for a phrase of VoxCPM2 and five for a sample, and the closest one that still has expression is kept. The sound is not
+altered: moving its tone, or passing an actor's reading through Seed-VC, made the person someone else.
+
+## The sound of a finished take
+
+A clone copies the microphone of its sample too. The sample is never brightened: that made the person hard to recognize
+(likeness 0.76 → 0.62). The finished speech is, which costs almost nothing (0.80 → 0.79): above 8.5 kHz the sound comes
+from VoxCPM2's codec when that model is downloaded (the file is then 48 kHz), the tone is moved 80 % of the way to the mean
+of four voices made for a film, pauses are lowered and a light compressor evens the level. *Studio sound* in Settings
+switches it off. See `finish` in `Sources/cns_studio.py`.
+
+Two more checks run by themselves: anything that sounds before, between or after phrases is silenced, and a calm phrase in
+which one word leaps 8 semitones or more is said again, up to three times.
 
 ## Pronunciation training
 
@@ -219,6 +254,6 @@ The picks are made by intonation, not by an emotion detector, so the choice is y
 per mood, the right mood came first for 4 and was among the three suggestions for 5 (by chance: 1 and 3).
 
 <p align="center">
-  <img src="screenshots/voices-moods-light.png" width="49%" alt="Moods card, light theme">
-  <img src="screenshots/voices-moods-dark.png" width="49%" alt="Moods card, dark theme">
+  <img src="screenshots/mac-voices-moods-light.png" width="49%" alt="Moods card, light theme">
+  <img src="screenshots/mac-voices-moods-dark.png" width="49%" alt="Moods card, dark theme">
 </p>

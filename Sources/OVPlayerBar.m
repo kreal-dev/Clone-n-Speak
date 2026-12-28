@@ -1,4 +1,5 @@
 #import "OVPlayerBar.h"
+#import <AVFoundation/AVFoundation.h>
 #import "OVDesign.h"
 #import "OVLocale.h"
 
@@ -39,7 +40,7 @@ static const CGFloat kTrackH = 4, kKnob = 12;
 }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
-- (NSSize)intrinsicContentSize { return NSMakeSize(120, 24); }
+- (NSSize)intrinsicContentSize { return NSMakeSize(NSViewNoIntrinsicMetric, 24); }
 - (void)setValue:(double)v {
     v = MAX(0, MIN(1, isfinite(v) ? v : 0));
     if (v == _value) return;
@@ -109,6 +110,8 @@ static const CGFloat kTrackH = 4, kKnob = 12;
 @property (nonatomic) OVSegmented *ab;
 @property (nonatomic) BOOL originalSide;
 @property (nonatomic) NSTimer *timer;
+@property (nonatomic, copy) NSString *measuredPath;
+@property (nonatomic) NSTimeInterval measured;
 @end
 
 @implementation OVPlayerBar
@@ -124,6 +127,7 @@ static const CGFloat kTrackH = 4, kKnob = 12;
 
 - (void)build {
     self.playButton = OVPlayButton(self, @selector(togglePlay:));
+    self.playButton.toolTip = L(@"Play or pause (Space)");
     self.elapsed = OVLabel(@"0:00", 12, NSFontWeightRegular, OVColor(OVRoleMuted));
     self.total = OVLabel(@"0:00", 12, NSFontWeightRegular, OVColor(OVRoleMuted));
     for (NSTextField *t in @[self.elapsed, self.total]) {
@@ -133,6 +137,7 @@ static const CGFloat kTrackH = 4, kKnob = 12;
     }
     self.elapsed.alignment = NSTextAlignmentRight;
     self.scrub = [[OVScrubber alloc] initWithFrame:NSZeroRect];
+    [self.scrub.widthAnchor constraintGreaterThanOrEqualToConstant:80].active = YES;
     __weak OVPlayerBar *w = self;
     self.scrub.onChange = ^(double v) { [w seekFraction:v]; };
     self.scrub.onStep = ^(NSTimeInterval dt) { [w seekBy:dt]; };
@@ -146,6 +151,7 @@ static const CGFloat kTrackH = 4, kKnob = 12;
     NSStackView *row = [NSStackView stackViewWithViews:@[self.playButton, self.elapsed, self.scrub, self.total, self.ab]];
     row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     row.alignment = NSLayoutAttributeCenterY;
+    row.distribution = NSStackViewDistributionFill;   // the line of the player takes all the room there is
     row.spacing = 10;
     [row setCustomSpacing:16 afterView:self.total];
     row.translatesAutoresizingMaskIntoConstraints = NO;
@@ -171,6 +177,18 @@ static const CGFloat kTrackH = 4, kKnob = 12;
 }
 
 #pragma mark State
+
+/// Length of the file the bar stands for, read once per file.
+- (NSTimeInterval)fileDuration {
+    NSString *path = self.activePath;
+    if (!path.length) return 0;
+    if (![path isEqualToString:self.measuredPath] || self.measured <= 0) {
+        AVAudioFile *f = [[AVAudioFile alloc] initForReading:[NSURL fileURLWithPath:path] error:nil];
+        self.measured = f && f.processingFormat.sampleRate > 0 ? f.length / f.processingFormat.sampleRate : 0;
+        self.measuredPath = path;
+    }
+    return self.measured;
+}
 
 - (BOOL)showsABSwitch { return self.originalPath.length > 0; }
 - (BOOL)originalSelected { return self.showsABSwitch && self.originalSide; }
@@ -199,7 +217,7 @@ static const CGFloat kTrackH = 4, kKnob = 12;
     self.playButton.enabled = self.activePath.length > 0;
     self.playButton.image = [NSImage imageWithSystemSymbolName:playing ? @"pause.fill" : @"play.fill" accessibilityDescription:nil];
     self.playButton.accessibilityLabel = playing ? L(@"Pause") : L(@"Play");
-    NSTimeInterval dur = here ? p.duration : 0, pos = here ? p.currentTime : 0;
+    NSTimeInterval dur = here && p.duration > 0 ? p.duration : [self fileDuration], pos = here ? p.currentTime : 0;   // the length shows before the first play
     self.scrub.duration = dur;
     self.scrub.position = pos;
     self.scrub.value = dur > 0 ? pos / dur : 0;
@@ -233,6 +251,7 @@ static const CGFloat kTrackH = 4, kKnob = 12;
 
 - (void)seekFraction:(double)v {
     id<OVPlaying> p = [self thePlayer];
+    if (self.activePath.length && ![p.currentPath isEqualToString:self.activePath]) [p play:self.activePath];   // a click on the line of a take that is not playing starts it there
     if (![p.currentPath isEqualToString:self.activePath] || p.duration <= 0) return;
     [p seek:v * p.duration];
     [self refresh];

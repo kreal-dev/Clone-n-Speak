@@ -141,6 +141,21 @@ class FakeVC:
         return block * 0.5, None, (0, 7.0)
 
 
+def _connect(path, timeout=5.0):
+    """The socket's file appears at bind, a moment before listen: until then a connection is refused."""
+    end = time.monotonic() + timeout
+    while True:
+        c = socket.socket(socket.AF_UNIX)
+        try:
+            c.connect(path)
+            return c
+        except ConnectionRefusedError:
+            c.close()
+            if time.monotonic() > end:
+                raise
+            time.sleep(0.01)
+
+
 def _wait_for(path):
     for _ in range(100):
         if os.path.exists(path):
@@ -172,8 +187,7 @@ class RealtimeProcess(unittest.TestCase):
             sockp = os.path.join(t, "rt.sock")
             with mock.patch.object(cns_proto, "emit", lambda ev, **kw: events.append((ev, kw))):
                 th, w = self._start(t, sockp)
-                c = socket.socket(socket.AF_UNIX)
-                c.connect(sockp)
+                c = _connect(sockp)
                 n = p.block_frame(0.15)
                 dec = p.FrameDecoder()
                 got = []
@@ -203,8 +217,7 @@ class RealtimeProcess(unittest.TestCase):
             sockp = os.path.join(t, "rt.sock")
             with mock.patch.object(cns_proto, "emit", lambda ev, **kw: events.append((ev, kw))):
                 th, w = self._start(t, sockp)
-                c = socket.socket(socket.AF_UNIX)
-                c.connect(sockp)
+                c = _connect(sockp)
                 n = p.block_frame(0.15)
                 dec = p.FrameDecoder()
                 got = []
@@ -227,8 +240,7 @@ class RealtimeProcess(unittest.TestCase):
             sockp = os.path.join(t, "rt.sock")
             with mock.patch.object(cns_proto, "emit", lambda ev, **kw: None):
                 th, w = self._start(t, sockp)
-                c = socket.socket(socket.AF_UNIX)
-                c.connect(sockp)
+                c = _connect(sockp)
                 c.sendall(p.pack_audio(0, np.zeros(480, dtype="<f4")))
                 th.join(5)
                 self.assertFalse(th.is_alive())

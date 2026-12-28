@@ -9,6 +9,7 @@
 #import "OVMemory.h"
 #import "OVExport.h"
 #import "OVModels.h"
+#import "OVJobStore.h"
 
 #pragma mark - Palette tile
 
@@ -139,6 +140,7 @@ static NSStackView *Rows(NSArray<NSView *> *rows, CGFloat gap) {
 
 @interface OVSettingsPage ()
 @property NSTextField *modelPath, *modelFree, *modelWarning;
+@property NSTextField *outputsPath, *outputsWarning;
 @property NSMutableArray<OVSliderRow *> *sliders;
 @property NSMutableDictionary<NSString *, NSButton *> *checks;  // defaults key → checkbox
 @property NSTextField *seedField, *engineInfo;
@@ -216,9 +218,9 @@ static NSStackView *Rows(NSArray<NSView *> *rows, CGFloat gap) {
     NSView *playback = OVStepCard(0, @"play.circle", L(@"Playback"), nil, autoPlay);
 
     OVSliderRow *attempts = [OVSliderRow rowWithTitle:L(@"Takes per phrase") hint:L(@"How many takes of each phrase are compared. The best one is kept: fewest recognition errors, most native pronunciation, most like the sample, dictionary stress.")
-                                                  key:@"improveAttempts" min:1 max:5 format:@"%.0f" integer:YES];
+                                                  key:@"improveAttempts" min:1 max:6 format:@"%.0f" integer:YES];
     OVSliderRow *threshold = [OVSliderRow rowWithTitle:L(@"Allowed mismatch") hint:L(@"Share of characters that may differ between the text and what Whisper hears. Lower is stricter.")
-                                                   key:@"improveThreshold" min:0.02 max:0.25 format:@"%.2f" integer:NO];
+                                                   key:@"improveThreshold" min:0.01 max:0.3 format:@"%.2f" integer:NO];
     [self.sliders addObjectsFromArray:@[attempts, threshold]];
     NSButton *prepare = OVCheckbox(L(@"Prepare Ukrainian text: abbreviations, years, units, apostrophes"), @"prepareText");
     self.checks[@"prepareText"] = prepare;
@@ -309,7 +311,7 @@ static NSStackView *Rows(NSArray<NSView *> *rows, CGFloat gap) {
 - (NSView *)audioTab {
     NSArray *specs = @[
         @[L(@"Decoding steps"), L(@"Higher is cleaner and more stable, but slower. 32 is standard."), @"numStep", @8, @64, @"%.0f", @YES],
-        @[L(@"Speech rate"), L(@"1.0 is the natural pace as judged by the model."), @"speed", @0.7, @1.4, @"%.2f×", @NO],
+        @[L(@"Speech rate"), L(@"1.0 is the natural pace as judged by the model."), @"speed", @0.5, @2.0, @"%.2f×", @NO],
         @[L(@"Text guidance strength"), L(@"Higher gives crisper diction, lower gives more natural intonation."), @"guidance", @1, @4, @"%.1f", @NO],
         @[L(@"Schedule shift (t_shift)"), L(@"Fine-tunes the noise schedule. Default is 0.1."), @"tShift", @0.05, @1, @"%.2f", @NO],
         @[L(@"Token temperature"), L(@"0 is deterministic. 0.3–0.7 adds more variety."), @"classTemp", @0, @1.5, @"%.2f", @NO],
@@ -326,11 +328,14 @@ static NSStackView *Rows(NSArray<NSView *> *rows, CGFloat gap) {
     }
     NSMutableArray *gen = [NSMutableArray arrayWithArray:basic];
     for (NSArray *c in @[@[L(@"Read numbers as words (2025 → дві тисячі двадцять п’ять)"), @"normalizeText"],
-                         @[L(@"Remove the sample’s accent when the text is in another language (learned once per voice, about a minute)"), @"adaptAccent"]]) {
+                         @[L(@"Remove the sample’s accent when the text is in another language"), @"adaptAccent"]]) {
         NSButton *b = OVCheckbox(c[0], c[1]);
         self.checks[c[1]] = b;
         [gen addObject:b];
     }
+    NSButton *studio = OVCheckbox(L(@"Studio sound: clean samples, clear and bright speech"), @"studioSound");
+    self.checks[@"studioSound"] = studio;
+    [advanced addObject:studio];
     [gen addObject:OVWrapLabel(L(@"Mood, intonation, energy, pitch, tone, pauses and volume are on the Speech page, under the masks button."), 13, nil)];
 
     self.seedField = OVField(@"-1");
@@ -345,6 +350,14 @@ static NSStackView *Rows(NSArray<NSView *> *rows, CGFloat gap) {
     NSStackView *advBox = Rows(advanced, 16);
     OVDisclosure *disc = [OVDisclosure disclosureWithTitle:L(@"Advanced generation") subtitle:nil symbol:@"slider.horizontal.3" content:advBox];
     [gen addObject:disc];
+    OVSliderRow *voxSteps = [OVSliderRow rowWithTitle:L(@"Decoding steps") hint:L(@"More steps can sound cleaner but take longer. 10 is standard.")
+                                                  key:@"voxSteps" min:4 max:30 format:@"%.0f" integer:YES];
+    OVSliderRow *closeness = [OVSliderRow rowWithTitle:L(@"Closeness") hint:L(@"Higher keeps closer to the description and the sample, lower gives freer, more varied speech. 2 is standard.")
+                                                   key:@"voxCfg" min:1 max:4 format:@"%.1f" integer:NO];
+    [self.sliders addObjectsFromArray:@[voxSteps, closeness]];
+    NSButton *retry = OVCheckbox(L(@"Speak a phrase again when it came out far too long"), @"voxRetry");
+    self.checks[@"voxRetry"] = retry;
+    [gen addObject:[OVDisclosure disclosureWithTitle:L(@"VoxCPM2") subtitle:nil symbol:@"sparkles" content:Rows(@[voxSteps, closeness, retry], 16)]];
     NSButton *reset = OVGhostButton(L(@"Restore defaults"), @"arrow.counterclockwise", self, @selector(resetGeneration:));
     [gen addObject:OVHStack(@[reset, OVSpacer()], 0)];
     NSView *generation = OVStepCard(0, @"waveform", L(@"Generation"), nil, Rows(gen, 16));
@@ -474,7 +487,13 @@ static NSArray<NSArray *> *QualityChoices(NSString *formatId) {
 - (NSView *)storageTab {
     NSButton *openOut = OVGhostButton(L(@"Recordings folder"), @"folder", self, @selector(openOutputs:));
     NSButton *openData = OVGhostButton(L(@"App folder"), @"folder", self, @selector(openSupport:));
-    NSView *rec = Rows(@[OVLabel(L(@"Recordings"), 14, NSFontWeightSemibold, nil), MonoMuted([[OVPaths outputs] stringByAbbreviatingWithTildeInPath])], 6);
+    self.outputsPath = MonoMuted(@"");
+    self.outputsWarning = OVWrapLabel(@"", 13, OVColor(OVRoleWarn));
+    NSButton *chooseOut = OVGhostButton(L(@"Choose…"), @"folder", self, @selector(chooseOutputs:));
+    NSButton *resetOut = OVGhostButton(L(@"Default folder"), nil, self, @selector(resetOutputs:));
+    NSView *rec = Rows(@[OVLabel(L(@"Recordings"), 14, NSFontWeightSemibold, nil), self.outputsPath, self.outputsWarning,
+                         OVHStack(@[chooseOut, resetOut, OVSpacer()], 8)], 6);
+    [self refreshOutputs];
     NSView *app = Rows(@[OVLabel(L(@"Voices, models and Python"), 14, NSFontWeightSemibold, nil),
                          MonoMuted([[OVPaths support] stringByAbbreviatingWithTildeInPath])], 6);
     NSView *files = OVStepCard(0, @"folder", L(@"Files"), nil, Rows(@[rec, app, OVHStack(@[openOut, openData, OVSpacer()], 8)], 16));
@@ -489,6 +508,30 @@ static NSArray<NSArray *> *QualityChoices(NSString *formatId) {
         Rows(@[modelHint, self.modelPath, self.modelFree, self.modelWarning, OVHStack(@[chooseModels, resetModels, showModels, OVSpacer()], 8)], 10));
     [self refreshModelFolder];
     return CardColumn(@[files, models]);
+}
+
+- (void)refreshOutputs {
+    self.outputsPath.stringValue = [[OVPaths outputs] stringByAbbreviatingWithTildeInPath];
+    NSString *warn = [OVPaths outputsWarning];
+    self.outputsWarning.stringValue = warn ?: @"";
+    self.outputsWarning.hidden = warn == nil;
+}
+- (void)chooseOutputs:(id)s {
+    NSOpenPanel *p = [NSOpenPanel openPanel];
+    p.canChooseDirectories = YES;
+    p.canChooseFiles = NO;
+    p.canCreateDirectories = YES;
+    p.message = L(@"Choose the folder for recordings");
+    if ([p runModal] != NSModalResponseOK) return;
+    [self useOutputs:p.URL.path];
+}
+- (void)resetOutputs:(id)s { [self useOutputs:nil]; }
+- (void)useOutputs:(NSString *)path {
+    [OVPaths setOutputsOverride:path];
+    // the task manager read the folder once at start: files there count as the app's own
+    OVJobStore.appDataRoots = @[[OVPaths support], [OVPaths outputs], NSTemporaryDirectory()];
+    [self refreshOutputs];
+    [[OVHistory shared] reload];
 }
 
 - (void)refreshModelFolder {
@@ -660,7 +703,7 @@ static NSArray<NSArray *> *QualityChoices(NSString *formatId) {
 
 - (void)resetGeneration:(id)s {
     for (NSString *k in @[@"numStep", @"guidance", @"speed", @"tShift", @"classTemp", @"posTemp", @"layerPenalty",
-                          @"normalizeText", @"adaptAccent", @"seed",
+                          @"normalizeText", @"adaptAccent", @"studioSound", @"seed", @"voxSteps", @"voxCfg", @"voxRetry",
                           @"improveAttempts", @"improveThreshold", @"prepareText"])
         [NSUserDefaults.standardUserDefaults removeObjectForKey:k];
     [self refreshControls];

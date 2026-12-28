@@ -207,6 +207,7 @@ static const NSTimeInterval kNotifyInterval = 0.25;
     do { ident = [OVJobStore newIdentifier]; } while ([self jobWithId:ident]);
     job.identifier = ident;
     job.kind = kind;
+    if (self.prepareRequest) request = self.prepareRequest(request ?: @{});
     job.origin = origin;
     job.lane = e.lane;
     job.state = OVJobQueued;
@@ -362,6 +363,13 @@ static const NSTimeInterval kNotifyInterval = 0.25;
     NSArray *pruned = [_store pruneJobs:_jobs];
     if (pruned.count) { [_jobs removeObjectsInArray:pruned]; [self postChange:nil immediate:YES]; }
     [self pump];
+}
+
+- (BOOL)hasActiveJobOfKind:(NSString *)kind name:(NSString *)name {
+    for (OVJob *j in self.all)
+        if (j.active && [j.kind isEqualToString:kind] && [j.request[@"name"] isKindOfClass:NSString.class]
+            && [j.request[@"name"] caseInsensitiveCompare:name] == NSOrderedSame) return YES;
+    return NO;
 }
 
 #pragma mark Stop, retry, remove

@@ -2,6 +2,8 @@
 #import <objc/runtime.h>
 #import "OVPages.h"
 #import "OVDesign.h"
+#import "OVUI.h"
+#import "OVPlayerBar.h"
 #import "OVPlugins.h"
 #import "OVJobs.h"
 #import "OVNetwork.h"
@@ -9,58 +11,87 @@
 #import "OVLocale.h"
 #import "OVStore.h"
 
-#pragma mark - Audio input of the Run sheet
+#pragma mark - File inputs of the Run sheet
 
-/// "Choose file…" plus "From history": holds the picked path.
+/// "Choose file…" plus "From history": holds the picked path, or several of them for a "files" input.
 @interface OVPluginAudioField : NSStackView
-@property (nonatomic, copy, nullable) NSString *path;
+@property (nonatomic, copy) NSArray<NSString *> *paths;
 @property NSTextField *label;
+@property BOOL many;
 @end
 
+/// The latest takes of the history whose files are still there, newest first.
+static NSArray<OVGeneration *> *RecentTakes(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (OVGeneration *g in OVHistory.shared.all) {
+        if (g.path.length && [NSFileManager.defaultManager fileExistsAtPath:g.path]) [out addObject:g];
+        if (out.count == 15) break;
+    }
+    return out;
+}
+
 @implementation OVPluginAudioField
-+ (instancetype)field {
++ (instancetype)fieldWithMany:(BOOL)many {
     OVPluginAudioField *f = [OVPluginAudioField new];
+    f.many = many;
     f.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     f.spacing = 8;
     f.label = OVLabel(L(@"No file chosen"), 13, NSFontWeightRegular, OVColor(OVRoleMuted));
     f.label.lineBreakMode = NSLineBreakByTruncatingMiddle;
     [f.label setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSButton *choose = OVSmallPill(OVGhostButton(L(@"Choose file…"), nil, f, @selector(choose:)));
+    NSButton *choose = OVSmallPill(OVGhostButton(many ? L(@"Choose files…") : L(@"Choose file…"), nil, f, @selector(choose:)));
     NSButton *hist = OVSmallPill(OVGhostButton(L(@"From history"), nil, f, @selector(history:)));
-    [f setViews:@[choose, hist, f.label] inGravity:NSStackViewGravityLeading];
+    NSMutableArray *views = [NSMutableArray arrayWithObjects:choose, hist, nil];
+    if (many) [views addObject:OVSmallPill(OVGhostButton(L(@"Clear"), nil, f, @selector(clear:)))];
+    [views addObject:f.label];
+    [f setViews:views inGravity:NSStackViewGravityLeading];
+    f.paths = @[];
     return f;
 }
-- (void)setPath:(NSString *)path {
-    _path = [path copy];
-    self.label.stringValue = path.length ? path.lastPathComponent : L(@"No file chosen");
-    self.label.toolTip = path;
+- (void)setPaths:(NSArray<NSString *> *)paths {
+    _paths = [[NSOrderedSet orderedSetWithArray:paths].array copy];
+    self.label.stringValue = !_paths.count ? L(@"No file chosen") : _paths.count == 1 ? _paths[0].lastPathComponent
+        : [NSString stringWithFormat:L(@"Files: %@"), @(_paths.count).stringValue];
+    self.label.toolTip = [[_paths valueForKey:@"lastPathComponent"] componentsJoinedByString:@"\n"];
 }
+- (void)add:(NSArray<NSString *> *)paths { self.paths = self.many ? [self.paths arrayByAddingObjectsFromArray:paths] : paths; }
+- (void)clear:(id)sender { self.paths = @[]; }
 - (void)choose:(id)sender {
     NSOpenPanel *p = [NSOpenPanel openPanel];
-    p.allowsMultipleSelection = NO;
-    if ([p runModal] == NSModalResponseOK) self.path = p.URL.path;
+    p.allowsMultipleSelection = self.many;
+    if ([p runModal] == NSModalResponseOK) [self add:[p.URLs valueForKey:@"path"]];
 }
 - (void)history:(NSButton *)sender {
     NSMenu *m = [NSMenu new];
-    NSArray<OVGeneration *> *all = OVHistory.shared.all;
-    for (OVGeneration *g in [all subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)15, all.count))]) {
-        if (!g.path.length || ![NSFileManager.defaultManager fileExistsAtPath:g.path]) continue;
+    NSArray<OVGeneration *> *takes = RecentTakes();
+    if (self.many && takes.count) {
+        NSMenuItem *all = [m addItemWithTitle:L(@"All recent takes") action:@selector(pickHistory:) keyEquivalent:@""];
+        all.target = self;
+        all.representedObject = [takes valueForKey:@"path"];
+    }
+    for (OVGeneration *g in takes) {
         NSString *t = g.text.length > 48 ? [[g.text substringToIndex:48] stringByAppendingString:@"…"] : g.text;
         NSMenuItem *it = [m addItemWithTitle:t.length ? t : g.path.lastPathComponent action:@selector(pickHistory:) keyEquivalent:@""];
         it.target = self;
-        it.representedObject = g.path;
+        it.representedObject = @[g.path];
     }
     if (!m.itemArray.count) [m addItemWithTitle:L(@"History is empty") action:nil keyEquivalent:@""].enabled = NO;
     [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, sender.bounds.size.height) inView:sender];
 }
-- (void)pickHistory:(NSMenuItem *)it { self.path = it.representedObject; }
+- (void)pickHistory:(NSMenuItem *)it { [self add:it.representedObject]; }
 @end
+
+/// An included plugin's own texts are in the app's translations; someone else's are shown as written.
+static NSString *Own(OVPlugin *p, NSString *s) { return p.included && s.length ? L(s) : s; }
 
 #pragma mark - Page
 
+/// The last run started from this page: kept while the app runs, so its result is there when the page comes back.
+static NSString *sLastJob, *sLastName;
+
 @interface OVPluginsPage ()
 @property OVSwitch *globalSwitch;
-@property NSStackView *listStack;
+@property NSStackView *listStack, *shelfStack;
 @property NSTextField *statusLabel;
 @property NSMutableDictionary<NSString *, OVSwitch *> *switches;
 // Run sheet
@@ -69,6 +100,12 @@
 @property NSMutableDictionary<NSString *, NSView *> *controls;
 @property OVPopup *actionPopup;
 @property NSAlert *runAlert;
+// Result card
+@property NSView *resultCard;
+@property NSStackView *resultStack;
+@property NSTextField *resultStatus;
+@property NSProgressIndicator *resultProgress;
+@property (copy) NSString *resultKey;   // what the card shows: job + state
 @end
 
 @implementation OVPluginsPage
@@ -86,9 +123,11 @@
     NSTextField *warn = OVWrapLabel(L(@"Plugins are code written by other people. They run in a restricted sandbox, but install only plugins you trust."), 13, OVColor(OVRoleMuted));
     NSButton *open = OVSmallPill(OVGhostButton(L(@"Open plugins folder"), @"folder", self, @selector(openFolder:)));
     NSButton *choose = OVSmallPill(OVGhostButton(L(@"Install from folder…"), @"plus", self, @selector(chooseFolder:)));
+    OVFlowRow *buttons = [OVFlowRow new];
+    [buttons setItems:@[open, choose]];
     NSView *card1 = OVStepCardWithAccessory(0, @"puzzlepiece.extension", L(@"Plugins"), OVProBadge(),
         OVFillStack(@[OVHStack(@[self.globalSwitch, enableLabel, OVSpacer()], 10), warn,
-                      OVHStack(@[open, choose, OVSpacer()], 8)], 12));
+                      buttons], 12));
 
     self.listStack = OVFillStack(@[], 10);
     self.statusLabel = OVWrapLabel(@"", 13, OVColor(OVRoleMuted));
@@ -96,11 +135,18 @@
     NSView *card2 = OVStepCard(0, @"square.stack.3d.up", L(@"Installed"), nil, OVFillStack(@[self.listStack, self.statusLabel], 12));
 
     NSView *header = OVPageHeader(L(@"Plugins"), L(@"Add your own tools to Clone’n’Speak."), nil);
-    self.view = OVPageScroll(@[header, card1, card2]);
+    self.resultStack = OVFillStack(@[], 10);
+    self.resultCard = OVStepCard(0, @"play.circle", L(@"Result"), nil, self.resultStack);
+    self.shelfStack = OVFillStack(@[], 10);
+    NSView *shelfCard = OVStepCard(0, @"shippingbox", L(@"Included"), nil, self.shelfStack);
+    self.view = OVPageScroll(@[header, card1, shelfCard, card2, self.resultCard]);
 
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(changed:) name:OVPluginsDidChangeNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(changed:) name:OVNetworkModeDidChangeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(jobChanged:) name:OVJobsDidChangeNotification object:nil];
     [self rebuildList];
+    [self rebuildShelf];
+    [self showResult];
     [pl reload:nil];
 }
 
@@ -109,6 +155,212 @@
 - (void)changed:(NSNotification *)n {
     self.globalSwitch.on = OVPlugins.shared.enabled;
     [self rebuildList];
+    [self rebuildShelf];
+}
+
+#pragma mark Included
+
+- (void)rebuildShelf {
+    for (NSView *v in [self.shelfStack.arrangedSubviews copy]) { [self.shelfStack removeArrangedSubview:v]; [v removeFromSuperview]; }
+    OVPlugins *pl = OVPlugins.shared;
+    if (!pl.shelf.count)
+        [self.shelfStack addArrangedSubview:OVWrapLabel(L(@"Plugins need the Python engine. Open Setup and install it first."), 13, OVColor(OVRoleMuted))];
+    for (NSDictionary *item in pl.shelf) {
+        NSString *pid = item[@"id"], *state = item[@"state"], *title = L(item[@"manifest"][@"name"]);
+        NSTextField *name = OVLabel(title, 14, NSFontWeightSemibold, nil);
+        NSMutableArray *lines = [NSMutableArray arrayWithObjects:name, OVWrapLabel(L(item[@"manifest"][@"description"]), 13, OVColor(OVRoleMuted)), nil];
+        BOOL taken = [state isEqual:@"other"] || [state isEqual:@"changed"];
+        if (taken) [lines addObject:OVWrapLabel(L(@"Another plugin with this name is installed. Remove it first."), 13, OVColor(OVRoleWarn))];
+        NSStackView *text = OVVStack(lines, 2);
+        text.alignment = NSLayoutAttributeLeading;
+        [text setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        NSMutableArray *views = [NSMutableArray arrayWithObjects:text, OVSpacer(), nil];
+        OVPlugin *p = [pl pluginWithId:pid];
+        if ([state isEqual:@"added"] && p && [pl isActive:p]) {
+            [views addObject:OVCompactBadge(L(@"Added"), OVRoleMuted)];
+        } else if (!taken) {
+            NSButton *add = OVSmallPill(OVGhostButton(L(@"Add"), @"plus", self, @selector(addClicked:)));
+            add.identifier = pid;
+            add.accessibilityLabel = [NSString stringWithFormat:@"%@ — %@", L(@"Add"), title];
+            [views addObject:add];
+        }
+        NSStackView *row = OVHStack(views, 10);
+        row.alignment = NSLayoutAttributeCenterY;
+        OVBoxView *box = [OVBoxView boxWithFill:OVColor(OVRoleSurface) border:OVColor(OVRoleBorder) radius:12];
+        [box addSubview:row];
+        OVPin(row, box, NSEdgeInsetsMake(10, 14, 10, 14));
+        [self.shelfStack addArrangedSubview:box];
+    }
+    OVFillWidth(self.shelfStack.arrangedSubviews, self.shelfStack);
+}
+
+/// One press adds an included plugin, turns it on and opens its form; the network is asked about only when it wants it.
+- (void)addClicked:(NSButton *)b {
+    NSString *pid = b.identifier;
+    BOOL network = NO;
+    for (NSDictionary *s in OVPlugins.shared.shelf)
+        if ([s[@"id"] isEqual:pid]) network = [s[@"manifest"][@"permissions"] containsObject:@"network"];
+    __weak typeof(self) weakSelf = self;
+    void (^add)(BOOL) = ^(BOOL allowed) {
+        [OVPlugins.shared addIncluded:pid allowNetwork:allowed completion:^(NSString *err) {
+            if (err) { [weakSelf setStatus:err error:YES]; return; }
+            [weakSelf setStatus:nil error:NO];
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf runPluginWithId:pid]; });
+        }];
+    };
+    if (network) [OVNetwork requestFeature:OVNetPluginNetwork window:self.view.window completion:^(BOOL allowed) { if (allowed) add(YES); }];
+    else add(NO);
+}
+
+#pragma mark Result
+
+- (void)jobChanged:(NSNotification *)n {
+    OVJob *job = n.object;
+    if (!job || [job.identifier isEqualToString:sLastJob]) [self showResult];
+}
+
+- (void)showResult {
+    OVJob *job = sLastJob ? [OVJobs.shared jobWithId:sLastJob] : nil;
+    NSString *key = job ? [NSString stringWithFormat:@"%@ %ld", job.identifier, (long)job.state] : @"";
+    if (![key isEqualToString:self.resultKey]) {
+        self.resultKey = key;
+        for (NSView *v in [self.resultStack.arrangedSubviews copy]) { [self.resultStack removeArrangedSubview:v]; [v removeFromSuperview]; }
+        self.resultStatus = nil;
+        self.resultProgress = nil;
+        self.resultCard.hidden = !job || job.state == OVJobStopped || job.state == OVJobInterrupted;
+        if (!self.resultCard.hidden) {
+            [self fillResult:job];
+            OVFillWidth(self.resultStack.arrangedSubviews, self.resultStack);
+        }
+    }
+    if (job.active) {   // progress and status change without a change of state
+        self.resultStatus.stringValue = job.status.length ? L(job.status) : @"";
+        self.resultProgress.indeterminate = job.progress < 0;
+        if (job.progress < 0) [self.resultProgress startAnimation:nil];
+        else self.resultProgress.doubleValue = job.progress;
+    }
+}
+
+- (void)fillResult:(OVJob *)job {
+    [self.resultStack addArrangedSubview:OVLabel(sLastName ?: job.title, 14, NSFontWeightSemibold, nil)];
+    if (job.active) {
+        self.resultStatus = OVWrapLabel(@"", 13, OVColor(OVRoleMuted));
+        self.resultProgress = OVProgressBar();
+        NSButton *stop = OVSmallPill(OVGhostButton(L(@"Stop"), @"stop.fill", self, @selector(stopRun:)));
+        for (NSView *v in @[self.resultStatus, self.resultProgress, OVHStack(@[stop, OVSpacer()], 8)]) [self.resultStack addArrangedSubview:v];
+        return;
+    }
+    if (job.state == OVJobFailed) {
+        NSString *why = job.error.length ? job.error : @"The task failed.";
+        NSString *own = [why hasPrefix:@"ValueError: "] ? [why substringFromIndex:12] : why;
+        [self.resultStack addArrangedSubview:OVWrapLabel(L(own), 13, OVColor(OVRoleErr))];
+        return;
+    }
+    NSSet *audio = [NSSet setWithArray:@[@"wav", @"mp3", @"m4a", @"aac", @"flac", @"aiff", @"aif", @"caf", @"ogg", @"opus"]];
+    if (job.outputs.count > 1)
+        [self.resultStack addArrangedSubview:OVHStack(@[OVSmallPill(OVGhostButton(L(@"Save all…"), @"folder", self, @selector(saveAll:))), OVSpacer()], 8)];
+    for (NSString *path in job.outputs) {
+        NSTextField *name = OVLabel([self nameOfOutput:path job:job], 13, NSFontWeightRegular, nil);
+        name.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        [name setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        NSButton *save = OVSmallPill(OVGhostButton(L(@"Save as…"), @"square.and.arrow.down", self, @selector(saveOutput:)));
+        NSButton *reveal = OVSmallPill(OVGhostButton(L(@"Reveal"), @"folder", self, @selector(revealOutput:)));
+        save.identifier = path;
+        reveal.identifier = path;
+        [self.resultStack addArrangedSubview:OVHStack(@[name, OVSpacer(), save, reveal], 8)];
+        if ([audio containsObject:path.pathExtension.lowercaseString] && [NSFileManager.defaultManager fileExistsAtPath:path]) {
+            OVPlayerBar *bar = [OVPlayerBar new];
+            bar.translatesAutoresizingMaskIntoConstraints = NO;
+            bar.path = path;
+            [self.resultStack addArrangedSubview:bar];
+        }
+    }
+    NSString *text = [job.result[@"text"] isKindOfClass:NSString.class] ? job.result[@"text"] : nil;
+    if (text.length) {
+        NSScrollView *ts = [NSTextView scrollableTextView];
+        NSView *area = OVTextArea(ts, 120);
+        NSTextView *tv = ts.documentView;
+        tv.font = [NSFont systemFontOfSize:13];
+        tv.richText = NO;
+        tv.editable = NO;
+        tv.string = text;
+        tv.accessibilityLabel = L(@"Result");
+        [self.resultStack addArrangedSubview:area];
+        NSButton *copy = OVSmallPill(OVGhostButton(L(@"Copy"), @"doc.on.doc", self, @selector(copyText:)));
+        NSButton *speak = OVSmallPill(OVGhostButton(L(@"Open in Speech"), @"waveform", self, @selector(openInSpeech:)));
+        [self.resultStack addArrangedSubview:OVHStack(@[speak, copy, OVSpacer()], 8)];
+    }
+    if (!job.outputs.count && !text.length)
+        [self.resultStack addArrangedSubview:OVWrapLabel(L(@"The plugin finished and returned nothing."), 13, OVColor(OVRoleMuted))];
+}
+
+- (void)stopRun:(id)sender {
+    OVJob *job = sLastJob ? [OVJobs.shared jobWithId:sLastJob] : nil;
+    if (job) [OVJobs.shared stop:job];
+}
+
+- (void)copyText:(id)sender {
+    NSString *text = [OVJobs.shared jobWithId:sLastJob ?: @""].result[@"text"];
+    if (![text isKindOfClass:NSString.class]) return;
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:text forType:NSPasteboardTypeString];
+}
+
+- (void)openInSpeech:(id)sender {
+    NSString *text = [OVJobs.shared jobWithId:sLastJob ?: @""].result[@"text"];
+    if ([text isKindOfClass:NSString.class]) OVOpenInSpeech(text);
+}
+
+/// The name as the plugin gave it: with its subfolder, if it made one.
+- (NSString *)nameOfOutput:(NSString *)path job:(OVJob *)job {
+    NSString *root = [job.workDirectory.stringByResolvingSymlinksInPath stringByAppendingString:@"/"];
+    NSString *real = path.stringByResolvingSymlinksInPath;
+    return [real hasPrefix:root] ? [real substringFromIndex:root.length] : path.lastPathComponent;
+}
+
+/// Copies every result into a chosen folder, keeping the subfolders; nothing is written over.
+- (void)saveAll:(id)sender {
+    OVJob *job = sLastJob ? [OVJobs.shared jobWithId:sLastJob] : nil;
+    if (!job) return;
+    NSOpenPanel *p = [NSOpenPanel openPanel];
+    p.canChooseFiles = NO;
+    p.canChooseDirectories = YES;
+    p.canCreateDirectories = YES;
+    __weak typeof(self) w = self;
+    [p beginSheetModalForWindow:self.view.window completionHandler:^(NSModalResponse r) {
+        if (r != NSModalResponseOK || !p.URL) return;
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSError *err = nil;
+        for (NSString *src in job.outputs) {
+            NSString *dst = [p.URL.path stringByAppendingPathComponent:[w nameOfOutput:src job:job]];
+            NSString *stem = dst.stringByDeletingPathExtension, *ext = dst.pathExtension;
+            for (NSUInteger n = 2; [fm fileExistsAtPath:dst]; n++) dst = [NSString stringWithFormat:@"%@ %lu.%@", stem, (unsigned long)n, ext];
+            [fm createDirectoryAtPath:dst.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+            if (![fm copyItemAtPath:src toPath:dst error:&err]) break;
+        }
+        if (err) [w setStatus:err.localizedDescription error:YES];
+        else [NSWorkspace.sharedWorkspace openURL:p.URL];
+    }];
+}
+
+- (void)revealOutput:(NSButton *)b {
+    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:b.identifier ?: @""]]];
+}
+
+- (void)saveOutput:(NSButton *)b {
+    NSString *src = b.identifier;
+    if (!src.length) return;
+    NSSavePanel *p = [NSSavePanel savePanel];
+    p.nameFieldStringValue = src.lastPathComponent;
+    __weak typeof(self) w = self;
+    [p beginSheetModalForWindow:self.view.window completionHandler:^(NSModalResponse r) {
+        if (r != NSModalResponseOK || !p.URL || [p.URL.path.stringByResolvingSymlinksInPath isEqualToString:src.stringByResolvingSymlinksInPath]) return;
+        NSError *err = nil;
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if ([fm fileExistsAtPath:src]) [fm removeItemAtPath:p.URL.path error:nil];   // the panel already asked about overwriting
+        if (![fm copyItemAtPath:src toPath:p.URL.path error:&err])
+            [w setStatus:err.localizedDescription ?: L(@"The file could not be saved.") error:YES];
+    }];
 }
 
 #pragma mark List
@@ -126,19 +378,20 @@
         [self.listStack addArrangedSubview:t];
     }
     [self.listStack addArrangedSubview:zone];
+    OVFillWidth(self.listStack.arrangedSubviews, self.listStack);
     [zone.heightAnchor constraintGreaterThanOrEqualToConstant:96].active = YES;
 }
 
 - (NSView *)rowForPlugin:(OVPlugin *)p {
     OVPlugins *pl = OVPlugins.shared;
     NSString *meta = [NSString stringWithFormat:L(@"Version %@ · by %@"), p.version ?: @"?", p.author ?: @"?"];
-    NSTextField *name = OVLabel(p.name ?: p.identifier, 14, NSFontWeightSemibold, nil);
+    NSTextField *name = OVLabel(Own(p, p.name ?: p.identifier), 14, NSFontWeightSemibold, nil);
     NSMutableArray *lines = [NSMutableArray arrayWithObjects:name, OVLabel(meta, 13, NSFontWeightRegular, OVColor(OVRoleMuted)), nil];
     if (p.error) {
         NSTextField *e = OVWrapLabel(p.error, 13, OVColor(OVRoleErr));
         [lines addObject:e];
     } else if (p.summary.length) {
-        [lines addObject:OVWrapLabel(p.summary, 13, OVColor(OVRoleMuted))];
+        [lines addObject:OVWrapLabel(Own(p, p.summary), 13, OVColor(OVRoleMuted))];
     }
     NSMutableArray *badges = [NSMutableArray array];
     if (p.wantsNetwork) [badges addObject:OVCompactBadge([pl networkAllowed:p] ? L(@"Network allowed") : L(@"Network closed"),
@@ -168,11 +421,13 @@
     reveal.identifier = p.identifier;
     for (NSButton *b in @[run, remove, reveal]) b.accessibilityLabel = [NSString stringWithFormat:@"%@ — %@", b.title, p.name ?: p.identifier];
 
-    NSStackView *row = OVHStack(@[sw, text, OVSpacer(), run, reveal, remove], 10);
-    row.alignment = NSLayoutAttributeCenterY;
+    // the buttons sit under the words: side by side they squeezed the name and cut it off
+    NSStackView *row = OVHStack(@[sw, text], 10);
+    row.alignment = NSLayoutAttributeTop;
+    NSStackView *all = OVFillStack(@[row, OVHStack(@[OVSpacer(), run, reveal, remove], 8)], 10);
     OVBoxView *box = [OVBoxView boxWithFill:OVColor(OVRoleSurface) border:OVColor(OVRoleBorder) radius:12];
-    [box addSubview:row];
-    OVPin(row, box, NSEdgeInsetsMake(12, 14, 12, 14));
+    [box addSubview:all];
+    OVPin(all, box, NSEdgeInsetsMake(12, 14, 12, 14));
     return box;
 }
 
@@ -183,6 +438,7 @@
 - (void)globalToggled:(OVSwitch *)s {
     OVPlugins.shared.enabled = s.on;
     [self rebuildList];
+    [self rebuildShelf];
 }
 
 - (void)pluginToggled:(OVSwitch *)s {
@@ -289,11 +545,26 @@
 
 - (void)runClicked:(NSButton *)b {
     OVPlugin *p = [self pluginForSender:b];
+    if (p.included && p.wantsNetwork && ![OVPlugins.shared networkAllowed:p]) {   // ours: ask again instead of failing
+        NSString *pid = p.identifier;
+        __weak typeof(self) weakSelf = self;
+        [OVNetwork requestFeature:OVNetPluginNetwork window:self.view.window completion:^(BOOL allowed) {
+            if (!allowed) return;
+            [OVPlugins.shared trust:p allowNetwork:YES];
+            [weakSelf runPluginWithId:pid];
+        }];
+        return;
+    }
+    [self runPluginWithId:b.identifier];
+}
+
+- (void)runPluginWithId:(NSString *)pid {
+    OVPlugin *p = [OVPlugins.shared pluginWithId:pid ?: @""];
     if (!p || ![OVPlugins.shared isActive:p]) return;
     self.runPlugin = p;
     NSAlert *a = [NSAlert new];
-    a.messageText = [NSString stringWithFormat:L(@"Run %@"), p.name ?: p.identifier];
-    a.informativeText = p.summary ?: @"";
+    a.messageText = [NSString stringWithFormat:L(@"Run %@"), Own(p, p.name ?: p.identifier)];
+    a.informativeText = Own(p, p.summary) ?: @"";
     [a addButtonWithTitle:L(@"Run")];
     [a addButtonWithTitle:L(@"Cancel")];
     self.runAlert = a;
@@ -303,7 +574,7 @@
     if (p.actions.count > 1) {
         self.actionPopup = [OVPopup popup];
         for (NSDictionary *act in p.actions) {
-            [self.actionPopup addItemWithTitle:act[@"label"] ?: act[@"id"]];
+            [self.actionPopup addItemWithTitle:Own(p, act[@"label"] ?: act[@"id"])];
             self.actionPopup.lastItem.representedObject = act[@"id"];
         }
         self.actionPopup.target = self;
@@ -345,10 +616,15 @@
     for (NSView *v in [self.formStack.arrangedSubviews copy]) { [self.formStack removeArrangedSubview:v]; [v removeFromSuperview]; }
     self.controls = [NSMutableDictionary dictionary];
     for (NSDictionary *in in action[@"inputs"]) {
-        NSString *name = in[@"name"], *type = in[@"type"], *label = in[@"label"] ?: name;
+        NSString *name = in[@"name"], *type = in[@"type"], *label = Own(self.runPlugin, in[@"label"] ?: name);
         NSView *c = nil;
-        if ([type isEqualToString:@"audio"]) {
-            c = [OVPluginAudioField field];
+        if ([type isEqualToString:@"audio"] || [type isEqualToString:@"files"]) {
+            OVPluginAudioField *f = [OVPluginAudioField fieldWithMany:[type isEqualToString:@"files"]];
+            if (self.runPlugin.included) {   // our own plugins start with the latest takes chosen
+                NSArray *takes = [RecentTakes() valueForKey:@"path"];
+                if (takes.count) f.paths = f.many ? takes : @[takes[0]];
+            }
+            c = f;
         } else if ([type isEqualToString:@"number"]) {
             double lo = in[@"min"] ? [in[@"min"] doubleValue] : 0, hi = in[@"max"] ? [in[@"max"] doubleValue] : 100;
             if (hi <= lo) hi = lo + 1;
@@ -360,8 +636,11 @@
             continue;
         } else if ([type isEqualToString:@"choice"]) {
             OVPopup *pop = [OVPopup popup];
-            for (NSString *ch in in[@"choices"]) [pop addItemWithTitle:ch];
-            if (in[@"default"]) [pop selectItemWithTitle:in[@"default"]];
+            for (NSString *ch in in[@"choices"]) {
+                [pop addItemWithTitle:Own(self.runPlugin, ch)];
+                pop.lastItem.representedObject = ch;
+            }
+            if (in[@"default"]) [pop selectItemAtIndex:MAX(0, [pop indexOfItemWithRepresentedObject:in[@"default"]])];
             pop.accessibilityLabel = label;
             c = OVFillPopup(pop);
             self.controls[name] = pop;
@@ -387,14 +666,14 @@
     for (NSDictionary *in in action[@"inputs"]) {
         NSString *name = in[@"name"], *type = in[@"type"];
         NSView *c = self.controls[name];
-        if ([type isEqualToString:@"audio"]) {
-            NSString *path = ((OVPluginAudioField *)c).path;
-            if (!path.length) { [self setStatus:[NSString stringWithFormat:L(@"Choose a file for “%@” first."), in[@"label"] ?: name] error:YES]; return; }
-            inputs[name] = path;
+        if ([type isEqualToString:@"audio"] || [type isEqualToString:@"files"]) {
+            NSArray *paths = ((OVPluginAudioField *)c).paths;
+            if (!paths.count) { [self setStatus:[NSString stringWithFormat:L(@"Choose a file for “%@” first."), Own(p, in[@"label"] ?: name)] error:YES]; return; }
+            inputs[name] = [type isEqualToString:@"files"] ? paths : paths[0];
         } else if ([type isEqualToString:@"number"]) {
             inputs[name] = @(((OVSliderRow *)c).value);
         } else if ([type isEqualToString:@"choice"]) {
-            inputs[name] = ((OVPopup *)c).titleOfSelectedItem ?: @"";
+            inputs[name] = ((OVPopup *)c).selectedItem.representedObject ?: @"";
         } else {
             inputs[name] = ((NSTextField *)c).stringValue ?: @"";
         }
@@ -403,8 +682,10 @@
     NSString *err = nil;
     OVJob *job = [OVPlugins.shared submit:p action:action[@"id"] inputs:inputs error:&err];
     if (!job) { [self setStatus:err ?: L(@"The plugin could not be started.") error:YES]; return; }
-    [self setStatus:[NSString stringWithFormat:L(@"Started “%@”. Follow it in Jobs; the result opens from there."), p.name ?: p.identifier] error:NO];
-    OVNavigate(@"jobs");
+    [self setStatus:nil error:NO];
+    sLastJob = job.identifier;
+    sLastName = Own(p, p.name ?: p.identifier);
+    [self showResult];
 }
 
 @end

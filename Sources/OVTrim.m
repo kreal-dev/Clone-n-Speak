@@ -11,6 +11,11 @@ NSTimeInterval OVClampTrimStart(NSTimeInterval start, NSTimeInterval end, NSTime
     return MAX(0, MIN(start, hi));
 }
 
+void OVTrimPreview(BOOL startMoved, NSTimeInterval start, NSTimeInterval end, NSTimeInterval *from, NSTimeInterval *to) {
+    *from = startMoved ? start : MAX(start, end - 1);
+    *to = startMoved ? MIN(end, start + 1) : end;
+}
+
 NSTimeInterval OVClampTrimEnd(NSTimeInterval start, NSTimeInterval end, NSTimeInterval duration, NSTimeInterval minKeep) {
     if (!isfinite(duration) || duration <= 0) return 0;
     if (!isfinite(end)) return duration;

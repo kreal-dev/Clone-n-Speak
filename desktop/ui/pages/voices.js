@@ -1,10 +1,11 @@
 // Voices: the list on the left, one voice on the right — its sample, its text, its moods.
 import { L, MOOD, S, act, active, avatar, badge, bar, btn, call, card, check, clock, confirm, dialog, div, done, drop, field, fileURL, fill, h, head, icon, langName, langOptions, menu, model, nav, on, p, pick, play,
-  playBtn, progressLine, select, set, task, toast, wave } from '../core.js';
+  playBtn, progressLine, select, set, slider, task, toast, wave } from '../core.js';
 import { ready } from '../gate.js';
 import { importYouTube } from './youtube.js';
 
-let current = null, trimming = false;
+let current = null, trimming = false, enhanceMode = '', strength = 18;
+const liveRounds = {};   // training job -> the rounds it has reported so far
 
 export function page() {
   const root = div('page'), list = div('scroll'), detail = div('page');
@@ -17,7 +18,7 @@ export function page() {
     if (path) await act('voices.sample', { id, path });
     refresh();
   };
-  const refreshList = () => fill(list, S.voices.map(v => h('button.vrow', { type: 'button', 'aria-current': String(v.id === current), onclick: () => { current = v.id; trimming = false; refresh(); } }, avatar(v.name),
+  const refreshList = () => fill(list, S.voices.map(v => h('button.vrow', { type: 'button', 'aria-current': String(v.id === current), oncontextmenu: e => { e.preventDefault(); act('reveal', { path: v.folder }); }, onclick: () => { current = v.id; trimming = false; refresh(); } }, avatar(v.name),
     h('div.grow', null, h('div.b.ell', null, v.name), p('muted small ell', v.reference ? [clock(v.seconds), v.language && langName(v.language), !cloned(v) && L('not cloned')].filter(Boolean).join(' · ') : L('No sample yet.'))))));
 
   function refresh() {
@@ -30,7 +31,8 @@ export function page() {
     }, 'bad')), nameCard(v), sampleCard(v), v.reference && textCard(v), v.reference && v.refText && moodsCard(v), v.reference && v.refText && trainCard(v));
   }
   const empty0 = () => div('', head(L('New voice'), L('Clone a voice from 3–10 seconds of speech.')), h('div', { style: 'height: 16px' }), card('audio-lines', L('Voice sample'), null, drop(L('Drop a recording here'), L('WAV, MP3, M4A, FLAC · 3–10 s · or click to choose'), ([f]) => add(f)),
-    div('row', btn(L('New voice'), 'plus', () => add()), btn(L('Bring voices from another computer…'), 'import', importVoices))));
+    div('row', btn(L('New voice'), 'plus', () => add()), btn(L('From a long recording…'), 'audio-waveform', async () => { await add(); if (voice()) mine(voice()); }, '', L('From a long recording: choose an interview or a podcast, the app finds where this voice speaks and picks a sample for each mood by intonation.')),
+      btn(L('Bring voices from another computer…'), 'import', importVoices))));
   async function importVoices() {
     const [d] = await pick({ directory: true });
     const n = d && await act('voices.import', { path: d });
@@ -44,6 +46,13 @@ export function page() {
   };
 
   // ---------------------------------------------------------------- sample
+  /** "Recording cleaned: …" with only what was really done, and the recording before and after. */
+  function studioRow(v) {
+    const words = { noise: L('noise removed'), hum: L('hum removed'), silence: L('silence trimmed'), volume: L('volume evened out'), tone: L('studio sound') };
+    return div('row', p('small ok grow', L('Recording cleaned: %@', v.studio.done.map(k => words[k]).join(', '))),
+      btn(L('Before'), 'play', () => play(fileURL(v.studio.before, v.stamp)), 'sm'), btn(L('After'), 'play', () => play(fileURL(v.studio.after, v.stamp)), 'sm'));
+  }
+
   function sampleCard(v) {
     const src = v.reference && fileURL(v.reference, v.stamp), status = p('muted small grow'), checkBox = div('col'), waveBox = div('col'), advice = div('row');
     const put = async path => { await act('voices.sample', { id: v.id, path }); toast(L('Sample saved. Check the text and click “Clone voice”.')); };
@@ -53,7 +62,9 @@ export function page() {
     status.textContent = v.reference ? (cloned(v) ? L('Sample saved') : L('New sample (not applied yet)')) + ' · ' + clock(v.seconds) : L('No sample yet.');
     const c = card('audio-lines', L('Voice sample'), cloned(v) && badge(L('OK'), 'ok'),
       drop(L('Drop a recording here'), L('WAV, MP3, M4A, FLAC · 3–10 s · or click to choose'), ([f]) => put(f)),
-      div('row', src && playBtn(src), status, limit, rec, btn('', 'download', async () => { const r = await importYouTube(); if (r) put(r.path); }, '', L('From YouTube…'))), checkBox, waveBox, advice, busy);
+      v.studio && studioRow(v),
+      div('row', src && playBtn(src), status, limit, rec, btn('', 'download', async () => { const r = await importYouTube(); if (r) put(r.path); }, '', L('From YouTube…')),
+        btn('', 'audio-waveform', () => mine(v), '', L('From a long recording: choose an interview or a podcast, the app finds where this voice speaks and picks a sample for each mood by intonation.'))), checkBox, waveBox, advice, busy);
     if (!v.reference) return c;
     let regions = [];
     const drawWave = () => {
@@ -85,15 +96,17 @@ export function page() {
       const st = await act('tools.status'), run = mode => async () => {
         const what = mode === 'dfn' ? 'dfn' : 'separate', ready = mode === 'light' || (mode === 'dfn' ? st.dfn.installed : st.separate.model_ready);
         if (!ready && !await task('tools.install', { what })) return;
-        const r = await task('voices.enhance', { id: v.id, mode });
+        enhanceMode = mode;
+        const r = await task('voices.enhance', { id: v.id, mode, strength });
         if (r) toast((r.cut?.removed_s > 0.05 ? L('Cut %.1f s of silence (start %.1f s, end %.1f s, %d pauses shortened).', r.cut.removed_s, r.cut.lead_removed_s, r.cut.tail_removed_s, r.cut.pauses_shortened) + ' ' : '') + L('Sample improved. Re-clone the voice to use it.'));
       };
       menu(improve, [[L('Light cleanup — cut silence and noise'), 'scissors', run('light')], [st.dfn.installed ? L('DeepFilterNet — strong noise removal') : L('DeepFilterNet (download, ~27 MB) — strong noise removal'), 'wand-sparkles', run('dfn')],
         [st.separate.model_ready ? L('Remove music') : L('Remove music (download, ~67 MB)'), 'activity', run('music')]]);
     }, '', L('Removes background noise and rumble, trims long pauses and evens out loudness. The original is kept.'));
-    fill(advice, btn(L('Trim'), 'scissors', () => { trimming = !trimming; drawWave(); }, '', L('Cut anything you don’t want from the start and the end of the sample: a breath, a word, a click. The original is kept.')), improve,
+    fill(advice, btn(L('Trim'), 'scissors', () => { trimming = !trimming; drawWave(); if (trimming) waveBox.querySelector('canvas')?.focus(); }, '', L('Cut anything you don’t want from the start and the end of the sample: a breath, a word, a click. The original is kept.')), improve,
       btn(L('Compare'), 'copy', () => compare(v), '', L('Choose several recordings of this voice to see which is the best: levels, noise and duplicates.')),
-      v.original && btn(L('Restore original'), 'undo-2', async () => { await act('voices.restore', { id: v.id }); toast(L('Original sample restored.')); }));
+      v.original && btn(L('Restore original'), 'undo-2', async () => { await act('voices.restore', { id: v.id }); toast(L('Original sample restored.')); }),
+      enhanceMode === 'dfn' && slider(L('Strength'), { min: 1, max: 30, step: 1, value: strength, def: 18, fmt: x => x.toFixed(0) + ' dB', tip: L('Noise reduction strength') }, x => { strength = x; }));
     return c;
   }
   async function compare(v) {
@@ -120,15 +133,25 @@ export function page() {
       toast(L('Done! The voice is selected on the Speech page.'));
       if (r.preview && S.settings.autoplay) play(fileURL(r.preview, Date.now()));
     };
-    if (v.accented) note.append(p('small warn', L('The sample has a noticeable accent: before its first speech in its own language the voice learns clean pronunciation (about two minutes, once).')));
-    if (v.adapted.length) note.append(div('row', p('muted small', L('Speaks without the sample’s accent: %@', v.adapted.map(langName).join(', '))), btn(L('Forget'), null, () => act('voices.forget', { id: v.id }), 'sm', L('Learn the pronunciation again the next time this voice speaks another language.'))));
+    if (v.accented) note.append(p('small warn', L('The sample has a noticeable accent. It is removed by itself when you speak (needs the download offered on the Speech page).')));
+    const hear = btn(L('Hear the clone'), 'play', () => play(fileURL(clip.preview, v.stamp)));
+    hear.hidden = true;
+    let clip = {};
+    const listen = btn(L('Listen'), null, e => {
+      const all = Object.entries(clip.adapted || {});
+      if (all.length === 1) play(fileURL(all[0][1], v.stamp));
+      else menu(e.currentTarget, all.map(([code, path]) => [langName(code), 'play', () => play(fileURL(path, v.stamp))]));
+    }, 'sm', L('The phrase the voice learned this language on.'));
+    listen.hidden = true;
+    call('voices.clips', { id: v.id }).then(r => { clip = r; hear.hidden = !(v.ready && r.preview); listen.hidden = !Object.keys(r.adapted).length; }).catch(() => {});
+    if (v.adapted.length) note.append(div('row', p('muted small', L('Trained: %@', v.adapted.map(langName).join(', '))), listen, btn(L('Forget'), null, () => act('voices.forget', { id: v.id }), 'sm', L('Removes the training. Other languages still work by themselves.'))));
     if (v.design) note.append(p('muted small', L('Made by VoxCPM2 from: “%@”', v.design)));
     return card('message-square-text', L('What the sample says'), null, ta, div('row', btn(asr ? L('Transcribe automatically') : L('Transcribe (download Whisper…)'), 'message-square-text', async () => {
       if (!asr) return nav('models');
       const r = await task('voices.transcribe', { id: v.id, language: v.languageAuto ? null : v.language });
       if (r) { ta.value = r.text; toast(L('Text transcribed — check it and correct it if needed.')); }
     }), btn(cloned(v) ? L('Re-clone voice') : L('Clone voice'), 'speech', () => clone(ta.value.trim()), 'cta'),
-      cloned(v) && btn(L('Speak'), 'arrow-right', async () => { await set({ voiceId: v.id }); nav('synth'); })), busy, note);
+      cloned(v) && btn(L('Speak'), 'arrow-right', async () => { await set({ voiceId: v.id }); nav('synth'); }), hear), busy, note);
   }
 
   // ---------------------------------------------------------------- moods
@@ -147,7 +170,8 @@ export function page() {
     const [path] = await pick();
     if (!path) return;
     const body = div('col'), chosen = {};
-    let id = null, res = null;
+    let id = null, res = null, neutral = null;
+    const main = h('input', { type: 'checkbox', checked: !v.reference });
     const line = progressLine(() => S.jobs.find(j => j.id === id));
     const run = async speaker => {
       fill(body, p('muted', L('Starting…')));
@@ -159,16 +183,19 @@ export function page() {
         if (!items.length) return null;
         chosen[mood] = 0;
         const on0 = h('input', { type: 'checkbox', checked: mood !== 'neutral', onchange: () => { chosen[mood] = on0.checked ? pickN : null; } });
-        if (mood === 'neutral') chosen[mood] = null;
+        if (mood === 'neutral') { chosen[mood] = null; neutral = items[0].path; }
         let pickN = 0;
-        return div('row nowrap', h('label.check', { style: 'width: 150px' }, on0, L(MOOD[mood][0])), ...items.map((it, i) => div('row nowrap', h('input.radio', { type: 'radio', name: 'c-' + mood, checked: i === 0, onchange: () => { pickN = i; on0.checked = true; chosen[mood] = i; } }), playBtn(fileURL(it.path, id)), h('span.small.num.muted', null, clock(it.end - it.start)))));
-      }));
+        return div('row nowrap', h('label.check', { style: 'width: 150px' }, on0, L(MOOD[mood][0])), ...items.map((it, i) => div('row nowrap', h('input.radio', { type: 'radio', name: 'c-' + mood, checked: i === 0, onchange: () => { pickN = i; on0.checked = true; chosen[mood] = i; if (mood === 'neutral') neutral = it.path; } }), playBtn(fileURL(it.path, id)), h('span.small.num.muted', null, clock(it.end - it.start)))));
+      }), h('label.check', null, main, L('Also make the neutral one the voice’s main sample')));
     };
     const d = dialog(L('Moods from a long recording'), body, [[L('Cancel'), () => { const j = S.jobs.find(x => x.id === id); if (active(j)) act('jobs.stop', { id }); return null; }], [L('Save moods'), () => res ? Object.entries(chosen).filter(([, i]) => i != null) : false, 'cta']], true);
     run(null);
     const keep = await d;
     if (!keep) return;
-    toast(L('The moods are being cloned one after another.'));
+    if (main.checked && neutral) {
+      await act('voices.sample', { id: v.id, path: neutral });
+      toast(L('The neutral clip is the voice’s sample now: check its text and click “Clone voice”.'));
+    } else toast(L('The moods are being cloned one after another.'));
     for (const [mood, i] of keep) await act('moods.set', { id: v.id, mood, path: res.candidates[mood][i].path });
   }
 
@@ -185,15 +212,44 @@ export function page() {
       fill(source, field(L('Learns from'), select(list, from, x => { from = x; say(); })), note, !seed && div('row', btn(L('Open Models'), 'package', () => nav('models'), 'sm')));
     };
     const info = div('col'), busy = progressLine(() => S.jobs.find(j => j.kind === 'train' && active(j) && j.title.startsWith(v.name)));
+    const rounds = div('list');
+    const running = () => S.jobs.find(j => j.kind === 'train' && active(j) && j.title === v.name + ' · ' + lang);
+    let asked = 0;
+    const showRounds = async () => {
+      const job = running(), n = ++asked;
+      let r;
+      try { r = await call('voices.rounds', { id: v.id, language: lang }); } catch { return; }
+      if (n !== asked) return;
+      const rows = job ? (liveRounds[job.id] || []).map(x => ({ ...x, sample: x.sample || (x.round === 0 ? r.original : null) })) : r.rows;
+      const use = async x => {
+        await act('voices.train_use', { id: v.id, language: lang, round: x });
+        toast(x ? L('The voice now speaks this language from round %ld.', x) : L('The voice speaks this language from its original sample again.'));
+      };
+      fill(rounds, rows.map(x => {
+        const tone = x.pronunciation >= 0.85 ? 'ok' : x.pronunciation >= 0.6 ? 'warn' : 'err', kept = !job && x.round === r.kept, mark = icon('check', 16);
+        mark.style.visibility = kept ? '' : 'hidden';
+        return div('item', h('span.ok', { title: kept ? L('The voice speaks this language from this sample') : '' }, mark), h('span.b.grow', null, x.round ? L('Round %ld', x.round) : L('Original sample')),
+          badge(L('pronunciation %.0f%%', x.pronunciation * 100), tone), badge(L('likeness %.0f%%', x.likeness * 100)),
+          x.sample && playBtn(fileURL(x.sample, v.stamp + '-' + x.pronunciation)), !job && !kept && (!x.round || x.sample) && btn(L('Use'), null, () => use(x.round), 'sm'));
+      }), !job && r.kept > 0 && div('row', btn(L('Back to the original sample'), 'undo-2', () => use(0), 'sm')));
+    };
     const show = () => {
+      showRounds();
       const t = v.training[lang];
       fill(info, t?.original ? div('row', badge(L('Pronunciation · %@', langName(lang)), 'accent'), h('span.small', null, L('%.0f%% · likeness %.0f%%%@', (t.trained || t.original).pronunciation * 100, (t.trained || t.original).likeness * 100, t.trained ? L(' · trained') : ''))) : p('muted small', L('not trained yet')));
     };
     show();
     sources();
     on('engines', source, sources);
+    let seen = '';
+    on('jobs', rounds, () => {
+      const job = running(), t = job?.train;
+      if (t) { const list = liveRounds[job.id] ||= []; if (!list.some(x => x.round === t.round)) list.push(t); }
+      const now = job ? job.id + ':' + (liveRounds[job.id]?.length || 0) : '';
+      if (now !== seen) { seen = now; showRounds(); }
+    });
     const pickLang = select(langOptions('').slice(1), lang, x => { lang = x; show(); sources(); }, { style: 'width: 210px', 'aria-label': L('Language') });
-    return card('graduation-cap', L('Clean pronunciation'), null, p('muted', L('Teach the voice clean pronunciation in this language, round by round, with the numbers of every round')), div('row', pickLang, btn(L('Train…'), 'graduation-cap', async () => { const r = await task('voices.train', { id: v.id, language: lang, narrator: from || null }); if (r) toast(L('Done! The voice is selected on the Speech page.')); }), info), source, busy);
+    return card('graduation-cap', L('Clean pronunciation'), null, p('muted', L('Speech already works by itself. Train only if you want to improve it.')), div('row', pickLang, btn(L('Train…'), 'graduation-cap', async () => { const r = await task('voices.train', { id: v.id, language: lang, narrator: from || null }); if (r) toast(L('Done! The voice is selected on the Speech page.')); }), info), source, busy, rounds);
   }
 
   fill(root, div('split', h('section.card', null, h('header', null, h('h2', null, L('My voices')), btn('', 'import', importVoices, 'sm', L('Bring voices from another computer…'))), btn(L('New voice'), 'plus', () => add()), list), detail));

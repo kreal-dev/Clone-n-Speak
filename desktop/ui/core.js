@@ -257,6 +257,15 @@ export async function ask(title, value = '', yes = L('Save')) {
 }
 
 // ---------------------------------------------------------------- files
+// "[angry]" / "[злость]" (cns_emotion.py): any one word in brackets that is not a sound the model voices or a pause
+export const EMOTION = /\[\s*(?!(?:laughter|sigh|confirmation-en|question-(?:en|ah|oh|ei|yi)|surprise-(?:ah|oh|wa|yo)|dissatisfaction-hnn|pause|пауза)\s*\])\p{L}(?:\p{L}|-){1,23}\s*\]/giu;
+/** The name a dragged take gets (OVDragName on a Mac): the words of its text, else the file's name without its date. */
+export function dragName(text, path) {
+  let words = text.replace(PAUSE, ' ').replace(EMOTION, ' ').replace(/ +(?=[,.!?;:…])/g, '').replace(/[\/\\:?*"<>|\n\r\t]/g, ' ').replace(/ {2,}/g, ' ').replace(/^[\s.]+|[\s.]+$/g, '');
+  words = [...words].slice(0, 40).join('').replace(/^[\s.]+|[\s.]+$/g, '');
+  const file = path.split(/[\\/]/).pop(), dot = file.lastIndexOf('.');
+  return (words || file.slice(0, dot).replace(/^\d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2} */, '')) + file.slice(dot);
+}
 export const AUDIO = ['.wav', '.mp3', '.m4a', '.flac', '.ogg', '.aac', '.opus', '.wma', '.mp4', '.mov', '.mkv', '.webm'];
 export async function upload(file) {
   const r = await (await fetch('/api/upload?name=' + encodeURIComponent(file.name), { method: 'POST', headers: { 'X-CNS': '1' }, body: file })).json();
@@ -310,18 +319,53 @@ export const clock = s => { s = Math.max(0, Math.round(s || 0)); const m = Math.
 export const audio = new Audio();
 let playing = null, range = null;
 const tick = () => { if (range && audio.currentTime >= range[1]) audio.pause(); fire('play'); if (!audio.paused) requestAnimationFrame(tick); };
+// the media keys and the system's panel drive this player, and show the text and the voice (as OVPlayer does on a Mac)
+const media = navigator.mediaSession;
+/** The title and artist of a sound of the app: the take's text and voice, else the file's name without its date. */
+export function describe(src) {
+  const path = new URL(src, location.origin).searchParams.get('p') || '';
+  const g = (S.history || []).find(g => [g.path, g.exported, g.dry].includes(path));
+  if (!g) {
+    const name = path.split(/[\\/]/).pop().replace(/\.[^.]*$/, '');
+    return { title: name.replace(/^\d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2} */, '') || name, artist: '' };
+  }
+  const t = g.text.split(/[\r\n]+/).join(' '), chars = [...t];
+  return { title: chars.length > 80 ? chars.slice(0, 79).join('') + '…' : t, artist: g.voice || '' };
+}
+function nowPlaying() {
+  if (!media || !playing) return;
+  const about = describe(playing);
+  if (media.metadata?.title !== about.title || media.metadata?.artist !== about.artist) media.metadata = new MediaMetadata(about);
+  media.playbackState = audio.paused ? 'paused' : 'playing';
+  if (audio.duration > 0 && isFinite(audio.duration)) media.setPositionState?.({ duration: audio.duration, position: Math.min(audio.currentTime, audio.duration), playbackRate: 1 });
+}
+for (const [action, fn] of [['play', () => audio.play().catch(() => {})], ['pause', () => audio.pause()], ['seekto', e => { audio.currentTime = e.seekTime; fire('play'); }]]) {
+  try { media?.setActionHandler(action, () => {}); media?.setActionHandler(action, fn); } catch { /* this web view has no such command */ }
+}
+for (const e of ['play', 'pause', 'loadedmetadata', 'seeked']) audio.addEventListener(e, nowPlaying);
 audio.onplay = tick;
 audio.onpause = audio.onended = () => fire('play');
 audio.onerror = () => { if (playing) { playing = null; toast(L('This file could not be read.'), true); fire('play'); } };
 export const isPlaying = src => playing === src && !audio.paused;
+const kept = new Map();   // while a file is being trimmed only the part between its handles is played
 export function play(src, from, to) {
   if (isPlaying(src) && from == null) return audio.pause();
+  if (from == null && kept.has(src)) { from = kept.get(src).start; to = kept.get(src).end; }
   if (playing !== src) { playing = src; audio.src = src; }
   else if (audio.ended || range) audio.currentTime = 0;
   range = to ? [from, to] : null;
   if (from != null) audio.currentTime = from;
   audio.play().catch(() => {});
 }
+export const isLoaded = src => playing === src;
+/** Moves the playhead of a sound without starting it. */
+export function seekSound(src, t) {
+  if (playing !== src) { audio.pause(); playing = src; range = null; audio.src = src; }
+  audio.currentTime = t;
+  fire('play');
+}
+export const hasSound = () => !!playing;
+export const toggleSound = () => audio.paused ? audio.play().catch(() => {}) : audio.pause();
 export const stopSound = () => { audio.pause(); Live.stop(); };
 export function playBtn(src, title) {
   const b = h('button.play', { type: 'button', disabled: !src, 'aria-label': title || L('Listen'), title: title || L('Listen'), onclick: () => play(typeof src === 'function' ? src() : src) });
@@ -344,8 +388,17 @@ async function peaks(src) {
 }
 /** Waveform of a file: click to seek, optional trim handles and marked regions. */
 export function wave(src, { cls = '', regions = [], trim = null } = {}) {
-  const c = h('canvas.wave', { class: cls });
-  let data = null;
+  const c = h('canvas.wave', { class: cls, tabindex: 0, role: 'slider', 'aria-label': L('Playhead') });
+  let data = null, pos = 0;   // the playhead stays here while another sound plays
+  if (trim) kept.set(src, trim); else kept.delete(src);
+  let soon;
+  /** The edge just moved is heard as soon as the handle stops: the second after the start, the last second before the end. */
+  const moved = key => {
+    trim.onchange?.(); draw();
+    clearTimeout(soon);
+    soon = setTimeout(() => { if (c.isConnected) play(src, ...(key === 'start' ? [trim.start, Math.min(trim.end, trim.start + 1)] : [Math.max(trim.start, trim.end - 1), trim.end])); }, 120);
+  };
+  const now = () => playing === src ? audio.currentTime : pos;
   const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
   const draw = () => {
     const w = c.clientWidth, hh = c.clientHeight, k = devicePixelRatio || 1;
@@ -353,7 +406,8 @@ export function wave(src, { cls = '', regions = [], trim = null } = {}) {
     c.width = w * k; c.height = hh * k;
     const g = c.getContext('2d');
     g.scale(k, k);
-    const n = Math.floor(w / 3), top = Math.max(0.05, ...data.out), at = playing === src ? audio.currentTime / data.seconds : 0;
+    const n = Math.floor(w / 3), top = Math.max(0.05, ...data.out), at = (pos = now()) / data.seconds;
+    c.setAttribute('aria-valuemin', 0); c.setAttribute('aria-valuemax', Math.round(data.seconds)); c.setAttribute('aria-valuenow', Math.round(pos)); c.setAttribute('aria-valuetext', clock(pos));
     for (const r of regions) { g.fillStyle = css(r.kind === 'clipping' ? '--err' : '--warn') + '38'; g.fillRect(r.start / data.seconds * w, 0, Math.max(2, (r.end - r.start) / data.seconds * w), hh); }
     for (let i = 0; i < n; i++) {
       let m = 0;
@@ -364,6 +418,7 @@ export function wave(src, { cls = '', regions = [], trim = null } = {}) {
       g.fillRect(i * 3, (hh - v) / 2, 2, v);
     }
     g.globalAlpha = 1;
+    if (pos > 0) { g.fillStyle = css('--text'); g.fillRect(Math.min(w - 1, at * w), 0, 1, hh); }
     if (trim) for (const s of [trim.start, trim.end]) { g.fillStyle = css('--accent'); g.beginPath(); g.roundRect(Math.max(0, Math.min(w - 4, s / data.seconds * w - 2)), 0, 4, hh, 2); g.fill(); }
   };
   peaks(src).then(d => { data = d; draw(); }).catch(() => {});
@@ -372,17 +427,33 @@ export function wave(src, { cls = '', regions = [], trim = null } = {}) {
   const at = e => Math.max(0, Math.min(1, (e.clientX - c.getBoundingClientRect().left) / c.clientWidth)) * data.seconds;
   c.onpointerdown = e => {
     if (!data) return;
-    if (!trim) { if (playing !== src) play(src, at(e)); else audio.currentTime = at(e); return; }
+    c.focus({ preventScroll: true });
+    if (!trim) { if (playing !== src) play(src, at(e)); else audio.currentTime = at(e); draw(); return; }
     const t = at(e), key = Math.abs(t - trim.start) < Math.abs(t - trim.end) ? 'start' : 'end';
     c.setPointerCapture(e.pointerId);
     const move = ev => {
       const v = at(ev);
       if (key === 'start') trim.start = Math.min(v, trim.end - 0.5); else trim.end = Math.max(v, trim.start + 0.5);
-      trim.onchange?.(); draw();
+      moved(key);
     };
     move(e);
     c.onpointermove = move;
     c.onpointerup = () => { c.onpointermove = c.onpointerup = null; };
+  };
+  const seek = t => {
+    pos = Math.max(0, Math.min(data.seconds, t));
+    seekSound(src, pos);
+  };
+  c.onkeydown = e => {
+    if (!data || e.ctrlKey || e.metaKey || e.altKey) return;
+    const step = e.shiftKey ? 5 : 1, t = now();
+    // by the key's place too: on a Cyrillic layout [ and ] type letters
+    if (e.key === 'ArrowLeft') seek(t - step);
+    else if (e.key === 'ArrowRight') seek(t + step);
+    else if (trim && (e.key === '[' || e.code === 'BracketLeft')) { trim.start = Math.max(0, Math.min(t, trim.end - 0.5)); moved('start'); }
+    else if (trim && (e.key === ']' || e.code === 'BracketRight')) { trim.end = Math.min(data.seconds, Math.max(t, trim.start + 0.5)); moved('end'); }
+    else return;
+    e.preventDefault();
   };
   c.redraw = draw;
   return c;
@@ -426,6 +497,8 @@ export const Live = {
     this.flush();
     return true;
   },
+  /** The sound that is already scheduled has not run out: the end of a take is heard after its task is over. */
+  playing() { return this.nodes.length > 0 && ctx().state === 'running' && ctx().currentTime < this.at; },
   stop() { this.muted = this.job; this.nodes.forEach(n => { try { n.stop(); } catch { /* not started */ } }); this.nodes = []; this.queue = []; },
 };
 
@@ -438,6 +511,11 @@ export function langName(code) {
   let n = code;
   try { n = names.of(code); } catch { /* unknown code */ }
   return n[0].toUpperCase() + n.slice(1);
+}
+/** The same inside a sentence: "English", «по-английски» (as spokenLanguage: on a Mac). */
+export function spokenLang(code) {
+  const name = langName(code), low = name.toLowerCase();
+  return S.language !== 'ru' ? name : low.endsWith('кий') ? 'по-' + low.slice(0, -1) : `на языке «${low}»`;
 }
 export function langOptions(auto) {
   const all = CODES.map(c => [c, langName(c)]).sort((a, b) => a[1].localeCompare(b[1], S.language));
@@ -452,8 +530,9 @@ const WORDS = {
   id: 'dan yang di ini itu untuk dengan tidak saya', ro: 'și este nu în la cu pe un o să', vi: 'là và của có không cho một những được', fi: 'ja on ei että se hän mutta kun', da: 'og det er en at på jeg ikke med', hu: 'és a az hogy nem egy van',
 };
 /** The language of a text: by script, by letters only one language has, then by its commonest words. */
+export const PAUSE = /\[\s*(?:pause|пауза)(?:\s+(\d+(?:[.,]\d*)?|[.,]\d+))?\s*\]/gi;
 export function detect(text) {
-  const t = text.toLowerCase();
+  const t = text.replace(PAUSE, ' ').replace(EMOTION, ' ').toLowerCase();
   if (t.replace(/[^\p{L}]/gu, '').length < 3) return null;
   const cyr = (t.match(/[\u0400-\u04ff]/g) || []).length, lat = (t.match(/[a-z\u00c0-\u024f]/g) || []).length;
   for (const [re, code] of SCRIPTS) if ((t.match(re) || []).length > Math.max(cyr, lat) * 0.6) return code;
@@ -474,11 +553,25 @@ export function detect(text) {
 
 export const MOOD = {
   neutral: ['Neutral', 'circle-dashed'], calm: ['Calm', 'leaf'], cheerful: ['Cheerful', 'sun'], energetic: ['Energetic', 'zap'],
-  serious: ['Serious', 'glasses'], warm: ['Warm', 'heart'], sad: ['Sad', 'cloud-rain'], storyteller: ['Storyteller', 'book-open'],
+  serious: ['Serious', 'glasses'], warm: ['Warm', 'heart'], sad: ['Sad', 'cloud-rain'], angry: ['Anger', 'flame'], scared: ['Fear', 'triangle-alert'], sarcastic: ['Sarcasm', 'drama'], storyteller: ['Storyteller', 'book-open'],
 };
 export const gb = b => b >= 1e9 ? (b / 1e9).toFixed(2) + ' ' + L('GB') : Math.max(1, Math.round(b / 1e6)) + ' ' + L('MB');
 export const model = kind => S.models.items.find(m => m.id === S.models.chosen[kind] && m.kind === kind);
 export const nav = page => { location.hash = page; };
+
+// ---------------------------------------------------------------- the model catalog
+let memory = 0, asking = null;
+/** The computer's memory in GB, asked once; 0 until known. */
+export const ramTotal = () => memory;
+export const askRam = () => asking ??= act('hardware').then(x => memory = x?.ram_total || 0);
+/** A computer sold as 16 GB reports a little less. */
+export const fits = (m, ram) => !ram || !m.ram || m.ram <= ram + 0.5;
+/** “Languages: 43 ▾”: their names in the interface's language, by the alphabet, the text's language on top. */
+export function languagesBtn(m, lang) {
+  const all = [...m.languages].sort((a, b) => (b === lang) - (a === lang) || langName(a).localeCompare(langName(b), S.language));
+  return btn(L('Languages: %lu ▾', all.length + (m.moreLanguages || 0)), null, e => menu(e.currentTarget, [div('pad langs', ...all.map(c => h(c === lang ? 'b' : 'span', null, langName(c))),
+    m.moreLanguages ? p('muted small', L('and %lu more', m.moreLanguages)) : null)]), 'sm');
+}
 /** A line that follows one task: status, bar and Stop. */
 export function progressLine(getJob) {
   const text = p('muted small'), b = bar(), stop = btn(L('Stop'), 'square', () => act('jobs.stop', { id: getJob().id }), 'sm');

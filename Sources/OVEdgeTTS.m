@@ -1,4 +1,5 @@
 #import "OVEdgeTTS.h"
+#import "OVVox.h"
 #import "OVRvcStore.h"
 #import "OVDesign.h"
 #import "OVUI.h"
@@ -8,10 +9,12 @@
 #import "OVStore.h"
 #import "OVPaths.h"
 #import "OVEngines.h"
+#import "OVModels.h"
 #import "OVProKit.h"
 #import "OVNetwork.h"
+#import "OVExport.h"
 
-static NSString *const kEngineKey = @"speechEngine";   // omnivoice | edge
+static NSString *const kEngineKey = @"speechEngine";   // omnivoice | voxcpm2 | edge | more
 static NSString *const kEngineEdge = @"edge";
 static NSString *const kLangKey = @"edgeLang", *const kVoiceKey = @"edgeVoice", *const kThenKey = @"edgeThen",
                        *const kThenKindKey = @"edgeThenKind", *const kThenRvcKey = @"edgeThenRvc", *const kThenVoiceKey = @"edgeThenVoice";
@@ -20,10 +23,11 @@ static NSString *const kEdgeChainChanged = @"OVEdgeChainDidChange";
 #pragma mark - The history entries
 
 /// Writes the history entry of a finished take and tags it with its source (Edge, or Edge → RVC / Seed-VC).
-static void RecordTake(NSString *path, NSString *text, NSString *label, NSString *dryPath) {
+static void RecordTake(NSString *path, NSString *text, NSString *label, NSString *dryPath, NSString *exported, NSString *formatId) {
     if (!path.length || ![NSFileManager.defaultManager fileExistsAtPath:path]) return;
     NSMutableDictionary *r = [@{@"seconds": @(OVAudioDuration(path))} mutableCopy];
     if (dryPath.length) r[@"dry_path"] = dryPath;
+    if (exported.length) { r[@"exported_path"] = exported; r[@"format"] = formatId; }
     OVHistory *h = OVHistory.shared;
     [h record:path text:text voice:nil result:r];
     NSString *plist = [path.stringByDeletingPathExtension stringByAppendingPathExtension:@"plist"];
@@ -81,6 +85,10 @@ static void RecordTake(NSString *path, NSString *text, NSString *label, NSString
     NSMutableDictionary *req = [@{@"text": text, @"voice": voice, @"rate": rate, @"pitch": pitch, @"volume": volume,
                                   @"out_name": out.lastPathComponent, @"_edgeVoice": voice} mutableCopy];
     if (then) req[@"_edgeThen"] = then;
+    NSMutableArray *chain = [NSMutableArray array];   // the effects as they are when Speak is pressed
+    for (NSDictionary *e in [NSUserDefaults.standardUserDefaults arrayForKey:@"effectsChain"])
+        if ([e isKindOfClass:NSDictionary.class] && [e[@"on"] boolValue]) [chain addObject:e];
+    if (chain.count) req[@"_edgeChain"] = chain;
     _starting = YES;
     _statusLine = L(@"Asking Microsoft’s voice…");
     _progress = -1;
@@ -118,6 +126,10 @@ static void RecordTake(NSString *path, NSString *text, NSString *label, NSString
 - (void)jobsChanged:(NSNotification *)n {
     OVJob *j = self.job;
     if (!j) return;
+    if ([j.kind isEqualToString:@"tool"]) {   // the effects run: its own block takes the result
+        if (j.active) { _statusLine = L(@"Applying effects…"); _progress = j.progress; [self announce]; }
+        return;
+    }
     if (j.active) {
         NSString *what = [j.kind isEqualToString:OVProKindEdge] ? L(@"Asking Microsoft’s voice…") : L(@"Changing the voice…");
         _statusLine = j.status.length ? j.status : what;
@@ -139,15 +151,25 @@ static void RecordTake(NSString *path, NSString *text, NSString *label, NSString
 
 - (void)edgeFinished:(OVJob *)j {
     NSString *wav = j.outputs.firstObject;
-    NSString *text = j.request[@"text"];
+    NSString *text = j.request[@"text"] ?: @"";
     NSString *voice = j.request[@"_edgeVoice"] ?: @"";
-    RecordTake(wav, text ?: @"", [NSString stringWithFormat:L(@"Edge · %@"), voice], nil);
     NSDictionary *then = [j.request[@"_edgeThen"] isKindOfClass:NSDictionary.class] ? j.request[@"_edgeThen"] : nil;
-    if (!then || !wav.length) { [self finishedWith:wav status:nil]; return; }
+    NSArray *chain = [j.request[@"_edgeChain"] isKindOfClass:NSArray.class] ? j.request[@"_edgeChain"] : nil;
+    [self processTake:wav text:text label:[NSString stringWithFormat:L(@"Edge · %@"), voice] dry:nil chain:chain done:^(NSString *note, BOOL stopped) {
+        if (!then || !wav.length || stopped) { [self finishedWith:wav note:note stopped:stopped]; return; }
+        // the voice change works from the speech without effects: they go on its result
+        NSString *raw = OVDryPathForOutput(wav);
+        [self changeVoice:[NSFileManager.defaultManager fileExistsAtPath:raw] ? raw : wav take:wav text:text then:then chain:chain];
+    }];
+}
+
+- (void)changeVoice:(NSString *)input take:(NSString *)wav text:(NSString *)text then:(NSDictionary *)then chain:(NSArray *)chain {
     BOOL seed = [then[@"engine"] isEqual:@"seedvc"];
-    NSMutableDictionary *req = [@{@"engine": seed ? @"seedvc" : @"rvc", @"input": wav, @"_name": then[@"name"] ?: @"",
-                                  @"_edgeText": text ?: @"", @"_edgeDry": wav} mutableCopy];
-    if (seed) req[@"target"] = then[@"target"] ?: @"";
+    NSMutableDictionary *req = [@{@"engine": seed ? @"seedvc" : @"rvc", @"input": input, @"_name": then[@"name"] ?: @"",
+                                  @"_edgeText": text, @"_edgeDry": wav} mutableCopy];
+    if (chain.count) req[@"_edgeChain"] = chain;
+    // by id: the voice's folder may have been renamed while the first step ran
+    if (seed) req[@"target"] = [[OVVoices shared] voiceWithId:then[@"voice"] ?: @""].referencePath ?: then[@"target"] ?: @"";
     else {
         // the user's saved Convert settings, when there are any
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
@@ -172,8 +194,70 @@ static void RecordTake(NSString *path, NSString *text, NSString *label, NSString
 
 - (void)convertFinished:(OVJob *)j {
     NSString *out = j.outputs.firstObject;
-    RecordTake(out, j.request[@"_edgeText"] ?: @"", j.request[@"_edgeLabel"] ?: L(@"Edge"), j.request[@"_edgeDry"]);
-    [self finishedWith:out status:nil];
+    NSArray *chain = [j.request[@"_edgeChain"] isKindOfClass:NSArray.class] ? j.request[@"_edgeChain"] : nil;
+    [self processTake:out text:j.request[@"_edgeText"] ?: @"" label:j.request[@"_edgeLabel"] ?: L(@"Edge") dry:j.request[@"_edgeDry"] chain:chain
+                 done:^(NSString *note, BOOL stopped) { [self finishedWith:out note:note stopped:stopped]; }];
+}
+
+/// A finished take gets what a normal take gets: the effects chain (cns_fx through the worker), then a copy in the chosen
+/// file format, then its history entry. `dry` is the A side the take already has (nil: the take before the effects).
+/// `note` is what went wrong on the way (the take is kept all the same).
+- (void)processTake:(NSString *)wav text:(NSString *)text label:(NSString *)label dry:(NSString *)dry chain:(NSArray *)chain
+               done:(void (^)(NSString *_Nullable note, BOOL stopped))done {
+    if (!wav.length || ![NSFileManager.defaultManager fileExistsAtPath:wav]) { done(nil, NO); return; }
+    void (^keep)(NSString *, NSString *, BOOL) = ^(NSString *dryPath, NSString *note, BOOL stopped) {
+        NSString *formatId = [OVSettings exportFormatId];
+        OVExportFormat fmt = [OVExport formatForIdentifier:formatId];
+        if (fmt == OVExportWAV) { RecordTake(wav, text, label, dryPath, nil, nil); done(note, stopped); return; }
+        NSInteger quality = [OVSettings exportQuality];
+        self->_starting = YES;
+        self->_statusLine = [NSString stringWithFormat:L(@"Saving as %@…"), formatId.uppercaseString];
+        self->_progress = -1;
+        [self announce];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *err = nil;
+            NSString *out = [OVExport exportFile:wav to:wav.stringByDeletingPathExtension format:fmt quality:quality error:&err];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_starting = NO;
+                RecordTake(wav, text, label, dryPath, out, formatId);
+                done(out ? note : [NSString stringWithFormat:L(@" · not saved as %@: %@"), formatId.uppercaseString, err.localizedDescription ?: L(@"unknown error")], stopped);
+            });
+        });
+    };
+    NSInteger loudness = [OVSettings fileLoudness];
+    if (!chain.count && !loudness) { keep(dry, nil, NO); return; }
+    // into a file of its own, swapped in when whole: a stopped or failed run leaves the take as it was
+    NSString *fxOut = [wav.stringByDeletingPathExtension stringByAppendingString:@".fx.wav"];
+    NSMutableDictionary *req = [@{@"cmd": @"fx_apply", @"audio": wav, @"out": fxOut, @"chain": chain ?: @[], @"_name": label} mutableCopy];
+    if (loudness) req[@"loudness"] = @(loudness);
+    NSString *error = nil;
+    OVJob *job = [OVJobs.shared submitKind:@"tool" request:req origin:@"app" onFinish:^(OVJob *fx) {
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if (fx.state != OVJobSucceeded || ![fm fileExistsAtPath:fxOut]) {
+            [fm removeItemAtPath:fxOut error:nil];
+            keep(dry, fx.state == OVJobStopped ? nil : [NSString stringWithFormat:L(@" · effects not applied: %@"), fx.error ?: L(@"unknown error")],
+                 fx.state == OVJobStopped);
+            return;
+        }
+        NSString *kept = dry;
+        if (kept.length || !chain.count) [fm removeItemAtPath:wav error:nil];   // loudness alone is no effect: no A side
+        else if ([fm moveItemAtPath:wav toPath:OVDryPathForOutput(wav) error:nil]) kept = OVDryPathForOutput(wav);
+        [fm moveItemAtPath:fxOut toPath:wav error:nil];
+        keep(kept, nil, NO);
+    } error:&error];
+    if (!job) { keep(dry, [NSString stringWithFormat:L(@" · effects not applied: %@"), error ?: L(@"unknown error")], NO); return; }
+    if (!job.active) return;   // it ended at once and has said so
+    _job = job;
+    _statusLine = L(@"Applying effects…");
+    _progress = -1;
+    [self announce];
+}
+
+- (void)finishedWith:(NSString *)path note:(NSString *)note stopped:(BOOL)stopped {
+    NSString *status = stopped ? L(@"Stopped") : nil;
+    if (!status && note.length)
+        status = [[NSString stringWithFormat:L(@"Done: %@ of audio"), OVFormatDuration(path.length ? OVAudioDuration(path) : 0)] stringByAppendingString:note];
+    [self finishedWith:path status:status];
 }
 
 - (void)finishedWith:(NSString *)path status:(NSString *)status {
@@ -201,6 +285,9 @@ static NSString *CachePath(void) {
 @interface OVEdgeTTS ()
 @property (readwrite) NSView *engineBlock, *view;
 @property OVSegmented *engineChoice, *thenKind;
+@property OVSegmented *threeEngines, *fourEngines;   // "More" is offered only once such a model is there
+@property OVPopup *morePopup;
+@property NSView *moreRow;
 @property OVPopup *langPopup, *voicePopup, *thenPopup;
 @property OVSwitch *thenSwitch;
 @property OVSliderRow *rate, *pitch, *volume;
@@ -280,11 +367,24 @@ static NSString *CachePath(void) {
 
 - (void)build {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    self.engineChoice = [OVSegmented segmentedWithItems:@[@[L(@"OmniVoice (on this Mac)"), @""], @[L(@"Edge TTS (online)"), @""]]];
-    self.engineChoice.target = self;
-    self.engineChoice.action = @selector(enginePicked:);
-    self.engineChoice.accessibilityLabel = L(@"Engine");
-    self.engineBlock = OVFieldBlock(L(@"Engine"), nil, self.engineChoice);
+    NSArray *three = @[@[L(@"OmniVoice"), @""], @[L(@"VoxCPM2"), @""], @[L(@"Edge TTS (online)"), @""]];
+    self.threeEngines = [OVSegmented segmentedWithItems:three];
+    self.fourEngines = [OVSegmented segmentedWithItems:[three arrayByAddingObject:@[L(@"More"), @""]]];
+    for (OVSegmented *c in @[self.threeEngines, self.fourEngines]) {
+        c.target = self;
+        c.action = @selector(enginePicked:);
+        c.accessibilityLabel = L(@"Engine");
+    }
+    self.morePopup = [OVPopup popup];
+    self.morePopup.target = self;
+    self.morePopup.action = @selector(morePicked:);
+    self.morePopup.accessibilityLabel = L(@"Model");
+    [self.morePopup setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.moreRow = OVFillPopup(self.morePopup);
+    NSStackView *engines = OVVStack(@[self.threeEngines, self.fourEngines, self.moreRow], 8);
+    OVFillWidth(@[self.moreRow], engines);
+    self.engineBlock = OVFieldBlock(L(@"Engine"), nil, engines);
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshEngines) name:OVModelsDidChangeNotification object:nil];
 
     __weak typeof(self) w = self;
     self.gate = OVEngineGateCard(L(@"Edge TTS"), @[OVEngineEdge], ^(BOOL ready) { w.ready = ready; [w refresh]; [w changed]; });
@@ -365,9 +465,37 @@ static NSString *CachePath(void) {
 #pragma mark Actions
 
 - (void)enginePicked:(OVSegmented *)s {
-    [NSUserDefaults.standardUserDefaults setObject:s.selectedIndex == 1 ? kEngineEdge : @"omnivoice" forKey:kEngineKey];
+    NSArray *engines = @[@"omnivoice", @"voxcpm2", kEngineEdge, @"more"];
+    [NSUserDefaults.standardUserDefaults setObject:engines[(NSUInteger)MIN(3, MAX(0, s.selectedIndex))] forKey:kEngineKey];
     [self refresh];
     [self changed];
+}
+
+- (void)morePicked:(OVPopup *)p {
+    for (OVModel *m in [OVModels.shared modelsOfKind:OVModelMore])
+        if ([m.catalogId isEqual:p.selectedItem.representedObject]) { [OVModels.shared select:m]; break; }
+    [self changed];
+}
+
+/// The engine switch and the choice of a model of family "more".
+- (void)refreshEngines {
+    BOOL more = [[NSUserDefaults.standardUserDefaults stringForKey:kEngineKey] isEqualToString:@"more"];
+    OVModels *mm = OVModels.shared;
+    OVModel *chosen = mm.moreSelection.downloading ? mm.moreSelection : mm.moreModel ?: mm.moreSelection;
+    NSMutableArray<OVModel *> *listed = [NSMutableArray array];
+    for (OVModel *m in [mm modelsOfKind:OVModelMore]) if (m.installed || (more && m == chosen)) [listed addObject:m];
+    BOOL four = more || listed.count;
+    self.threeEngines.hidden = four;
+    self.fourEngines.hidden = !four;
+    self.engineChoice = four ? self.fourEngines : self.threeEngines;
+    self.engineChoice.selectedIndex = self.selected ? 2 : more ? 3 : [OVVox selected] ? 1 : 0;
+    self.moreRow.hidden = !more || !listed.count;
+    [self.morePopup removeAllItems];
+    for (OVModel *m in listed) {
+        NSMenuItem *it = [self.morePopup.menu addItemWithTitle:m.title action:nil keyEquivalent:@""];
+        it.representedObject = m.catalogId;
+    }
+    if (chosen) [self.morePopup selectItemAtIndex:MAX(0, [self.morePopup indexOfItemWithRepresentedObject:chosen.catalogId])];
 }
 
 - (void)langPicked:(OVPopup *)p {
@@ -512,7 +640,7 @@ static NSString *CachePath(void) {
 }
 
 - (void)refresh {
-    self.engineChoice.selectedIndex = self.selected ? 1 : 0;
+    [self refreshEngines];
     self.view.hidden = !self.selected;
     self.ready = [OVEngines.shared pythonForEngine:OVEngineEdge] != nil;
     self.voiceList = [OVEdgeTTS readVoiceCache:CachePath()];
@@ -550,7 +678,7 @@ static NSString *CachePath(void) {
         id sel = self.thenPopup.selectedItem.representedObject;
         if (self.thenKind.selectedIndex == 1) {
             OVVoice *v = [sel isKindOfClass:NSString.class] ? [OVVoices.shared voiceWithId:sel] : nil;
-            if (v) then = @{@"engine": @"seedvc", @"target": v.referencePath, @"name": v.name};
+            if (v) then = @{@"engine": @"seedvc", @"target": v.referencePath, @"voice": v.identifier, @"name": v.name};
         } else if ([sel isKindOfClass:NSString.class] && [sel length]) {
             then = @{@"engine": @"rvc", @"model": sel, @"name": self.thenPopup.selectedItem.title};
         }

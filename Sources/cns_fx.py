@@ -416,7 +416,11 @@ def fx_apply(req):
     if req.get("dry_out"):
         core.write_audio(req["dry_out"], wav, rate)
     tail = tail_seconds(chain, rate)
-    seconds = core.write_audio(out, apply_chain(wav, rate, chain, extend=True), rate)
+    y = apply_chain(wav, rate, chain, extend=True)
+    if req.get("loudness") and y.ndim == 1:  # the last step of an Edge take (cns_loudness)
+        import cns_loudness
+        y = cns_loudness.apply(y, rate, {"params": {"loudness": req["loudness"]}})
+    seconds = core.write_audio(out, y, rate)
     return {"path": out, "seconds": round(seconds, 3), "tail": round(tail, 3)}
 
 

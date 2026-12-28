@@ -95,6 +95,19 @@ static const NSUInteger OVWorkerQueueLimit = 16;
                 [fm removeItemAtPath:[runtime stringByAppendingPathComponent:name] error:nil];
         }
     }
+    NSString *tone = [runtime stringByAppendingPathComponent:@"studio-tone.json"];   // the tone studio sound aims at
+    if (![fm contentsEqualAtPath:[bundled stringByAppendingPathComponent:@"studio-tone.json"] andPath:tone]) {
+        [fm removeItemAtPath:tone error:nil];
+        [fm copyItemAtPath:[bundled stringByAppendingPathComponent:@"studio-tone.json"] toPath:tone error:nil];
+    }
+    // the native narrators of accent removal (narrators/*.wav and their words) travel with the scripts
+    [fm removeItemAtPath:[runtime stringByAppendingPathComponent:@"actors"] error:nil];   // of an earlier build
+    for (NSString *folder in @[@"narrators"]) {
+        NSString *voices = [bundled stringByAppendingPathComponent:folder], *copy = [runtime stringByAppendingPathComponent:folder];
+        if ([fm contentsEqualAtPath:voices andPath:copy]) continue;
+        [fm removeItemAtPath:copy error:nil];
+        [fm copyItemAtPath:voices toPath:copy error:nil];
+    }
     return dst;
 }
 
@@ -299,6 +312,10 @@ static NSString *_Nullable (^gRequestGuard)(NSDictionary *);
         r[@"model"] = m;
     }
     r[@"asr_bits"] = @([OVSettings asrBits]);
+    // VoxCPM2, when downloaded: reads a narrator in the asked mood and lifts 24 kHz speech to 48 kHz
+    NSString *vox = [r[@"cmd"] isEqual:@"synth"] ? [OVModels shared].voxModel.localPath : nil;
+    if (vox) r[@"vox_model"] = @{@"path": vox};
+    if (![NSUserDefaults.standardUserDefaults boolForKey:@"studioSound"] && [NSUserDefaults.standardUserDefaults objectForKey:@"studioSound"]) r[@"studio"] = @NO;   // on unless switched off
     [self resetPeak];
     [self.idleTimer invalidate];
     self.currentId = self.nextId++;

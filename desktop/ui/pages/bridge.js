@@ -1,5 +1,16 @@
 // The Bridge card of the API page, and the pairing question (asked on any page while the app is open).
 import { L, S, act, badge, btn, card, confirm, copyText, dialog, div, fill, gb, h, on, p } from '../core.js';
+import { qr } from '../qr.js';
+
+/** The address as a QR code: black on white in every theme, with the quiet zone a camera needs. */
+function code(url) {
+  const m = qr(url), n = m.length + 8, ns = 'http://www.w3.org/2000/svg';
+  const el = (tag, attrs) => { const x = document.createElementNS(ns, tag); for (const k in attrs) x.setAttribute(k, attrs[k]); return x; };
+  const svg = el('svg', { viewBox: `0 0 ${n} ${n}`, width: 160, height: 160, role: 'img', 'aria-label': L('QR code of the Bridge address'), 'shape-rendering': 'crispEdges', class: 'qr' });
+  const path = m.map((row, r) => row.map((dark, c) => dark ? `M${c + 4} ${r + 4}h1v1h-1z` : '').join('')).join('');
+  svg.append(el('rect', { width: n, height: n, fill: '#fff' }), el('path', { d: path, fill: '#000' }));
+  return svg;
+}
 
 let asked = null;   // {id, box}: the pairing dialog on screen
 
@@ -37,7 +48,7 @@ export function bridgeCard() {
       div('row', busy ? btn(L('Stop Bridge'), 'square', () => act('bridge.stop')) : btn(L('Start Bridge'), 'play', start), b.status && h('span.muted.small', { role: 'status' }, L(b.status))),
       b.error && p('small err', L(b.error)),
       b.state === 'running' && b.url && div('col', div('row nowrap', h('code.grow.ell', { 'aria-label': L('Bridge address'), style: 'user-select: all' }, b.url), btn(L('Copy'), 'copy', () => copyText(b.url), 'sm')),
-        p('muted small', L('This address changes every time you start Bridge.'))),
+        div('row nowrap', code(b.url), p('muted small grow', L('This address changes every time you start Bridge.')))),
       h('b', null, L('Devices')),
       b.devices.length ? div('list', b.devices.map(d => div('item', h('div.grow', null, div('ell', d.name), p('muted small', L('Added %@', date(d.created)) + '  ·  ' + (d.seen ? L('Last seen %@', date(d.seen)) : L('Never connected')))),
         btn(L('Revoke'), null, async () => { if (await confirm(L('Revoke this device?'), L('It loses access at once and has to ask to connect again.'), L('Revoke'), true)) await act('bridge.revoke', { id: d.id }); }, 'sm', L('Revoke %@', d.name)))))

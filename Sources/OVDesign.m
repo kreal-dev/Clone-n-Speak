@@ -76,10 +76,22 @@ static void Center(NSView *child, NSView *parent) {
 @property (nonatomic) CGFloat pillHeight;
 @property NSLayoutConstraint *heightConstraint;
 @end
-@implementation OVPillButton
+@implementation OVPillButton {
+    NSString *_spoken;
+}
 - (instancetype)initWithFrame:(NSRect)f {
     if ((self = [super initWithFrame:f])) _pillHeight = 36;
     return self;
+}
+/// VoiceOver read the symbol's own name ("play", "Add People/Follow", "Right") in place of the words on the button.
+- (void)setAccessibilityLabel:(NSString *)label {
+    _spoken = [label copy];
+    [super setAccessibilityLabel:label];
+}
+- (NSString *)accessibilityLabel {
+    if (_spoken.length) return _spoken;
+    if (self.title.length) return self.title;
+    return self.toolTip.length ? self.toolTip : super.accessibilityLabel;
 }
 /// An NSButton with a symbol image reports alignment insets (the image's), which made the frame taller than the constraint.
 - (NSEdgeInsets)alignmentRectInsets { return NSEdgeInsetsZero; }
@@ -104,7 +116,7 @@ static void Center(NSView *child, NSView *parent) {
 - (void)setEnabled:(BOOL)e { [super setEnabled:e]; self.needsDisplay = YES; }
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
-    for (NSTrackingArea *a in self.trackingAreas) [self removeTrackingArea:a];
+    for (NSTrackingArea *a in self.trackingAreas) if (a.owner == self) [self removeTrackingArea:a];   // the others are the system’s: tooltips live there
     [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:self.bounds options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow owner:self userInfo:nil]];
 }
 - (void)mouseEntered:(NSEvent *)e { self.hovered = YES; self.needsDisplay = YES; }
@@ -1488,7 +1500,7 @@ NSView *OVTextArea(NSScrollView *textScroll, CGFloat minHeight) {
 - (NSBackgroundStyle)interiorBackgroundStyle { return NSBackgroundStyleNormal; }
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
-    for (NSTrackingArea *a in self.trackingAreas) [self removeTrackingArea:a];
+    for (NSTrackingArea *a in self.trackingAreas) if (a.owner == self) [self removeTrackingArea:a];   // the others are the system’s: tooltips live there
     [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
         options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil]];
 }

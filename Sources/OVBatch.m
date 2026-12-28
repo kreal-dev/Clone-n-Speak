@@ -29,6 +29,9 @@ NSDictionary *OVBatchRequest(NSArray<NSDictionary *> *items, OVVoice *voice, NSS
             r[@"quality"] = @(q < 0 ? -1 : q);
         }
         if ([p[@"chain"] isKindOfClass:NSArray.class] && [p[@"chain"] count]) r[@"chain"] = p[@"chain"];
+    } else if ([gEnv respondsToSelector:@selector(currentChain)]) {
+        NSArray *chain = [gEnv currentChain];
+        if (chain.count) r[@"chain"] = chain;
     }
     return r;
 }
@@ -45,7 +48,7 @@ NSDictionary *OVBatchRequest(NSArray<NSDictionary *> *items, OVVoice *voice, NSS
     OVJobContext *_ctx;
     NSDictionary *_req, *_voiceSpec;
     NSArray *_items;
-    NSString *_outDir, *_ext;
+    NSString *_outDir, *_ext, *_engine;
     OVExportFormat _format;
     NSInteger _quality, _next, _failed, _skipped;
     NSMutableArray *_outputs, *_errors, *_history;
@@ -73,6 +76,7 @@ NSDictionary *OVBatchRequest(NSArray<NSDictionary *> *items, OVVoice *voice, NSS
     if (!_items.count) { [self fail:L(@"There is nothing to speak. Add text or a file and start again.")]; return; }
     if (!_outDir.length) { [self fail:L(@"Choose a folder for the audio files and start again.")]; return; }
     NSString *voiceId = [_req[@"voice"] isKindOfClass:NSString.class] ? _req[@"voice"] : nil;
+    _engine = [_env respondsToSelector:@selector(engine)] ? [_env engine] : @"omnivoice";
     if (voiceId) {
         NSString *lang = [_req[@"language"] isKindOfClass:NSString.class] && ![_req[@"language"] isEqualToString:@"auto"] ? _req[@"language"] : nil;
         _voiceSpec = [_env voiceSpecForId:voiceId language:lang];
@@ -114,6 +118,8 @@ NSDictionary *OVBatchRequest(NSArray<NSDictionary *> *items, OVVoice *voice, NSS
     if (model) r[@"model"] = model;
     if (_voiceSpec) r[@"voice"] = _voiceSpec;
     if ([_req[@"chain"] isKindOfClass:NSArray.class]) r[@"chain"] = _req[@"chain"];
+    if ([_env respondsToSelector:@selector(adaptRequest:voiceId:engine:)])
+        [_env adaptRequest:r voiceId:[_req[@"voice"] isKindOfClass:NSString.class] ? _req[@"voice"] : nil engine:_engine ?: @"omnivoice"];
     return r;
 }
 

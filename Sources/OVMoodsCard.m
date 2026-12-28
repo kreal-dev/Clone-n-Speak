@@ -15,20 +15,27 @@ NSString *OVMoodSymbol(NSString *mood) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         symbols = @{@"neutral": @"face.dashed", @"calm": @"leaf", @"cheerful": @"sun.max", @"energetic": @"bolt",
-                    @"serious": @"eyeglasses", @"warm": @"heart", @"sad": @"cloud.rain", @"storyteller": @"book"};
+                    @"serious": @"eyeglasses", @"warm": @"heart", @"sad": @"cloud.rain", @"storyteller": @"book",
+                    @"angry": @"flame", @"scared": @"exclamationmark.triangle", @"sarcastic": @"theatermasks"};
     });
     return symbols[mood] ?: @"circle";
 }
 
 void OVCloneMood(OVVoice *voice, NSString *mood, void (^status)(NSString *), void (^done)(NSString *)) {
     NSDictionary *spec = [OVSettings modelSpec];
-    if (!spec) { done(L(@"Finish setup first: the OmniVoice engine and model.")); return; }
+    // without OmniVoice, VoxCPM2 needs only what the sample says: no voice profile is made
+    if (!spec && ![OVModels shared].voxModel.localPath) { done(L(@"Finish setup first: the OmniVoice engine and model.")); return; }
     OVModel *asr = [OVModels shared].asrModel;
     NSString *text = voice.moods[mood][@"refText"] ?: @"";
     if (!asr && !text.length) { done(L(@"Download Whisper on the Models page: it writes down what each mood sample says.")); return; }
     NSString *audio = [voice moodReferencePath:mood], *vid = voice.identifier;
-    NSMutableDictionary *req = [@{@"cmd": @"clone", @"model": spec, @"audio": audio, @"ref_text": text,
-                                  @"out": [voice moodPromptPath:mood], @"language": voice.language ?: @"auto"} mutableCopy];
+    // without OmniVoice a short sample with its text is all VoxCPM2 needs; a long one is cut to its best seconds first
+    BOOL longSample = !spec && OVAudioDuration(audio) > 20;
+    if (!spec && text.length && !longSample) { done(nil); return; }
+    if (longSample && !asr) { done(L(@"The sample is long. Download Whisper on the Models page, or cut it to 20 s with Trim edges.")); return; }
+    NSMutableDictionary *req = [@{@"cmd": spec ? @"clone" : @"vox_sample", @"audio": audio, @"language": voice.language ?: @"auto"} mutableCopy];
+    if (spec) [req addEntriesFromDictionary:@{@"model": spec, @"ref_text": text, @"out": [voice moodPromptPath:mood]}];
+    else [req addEntriesFromDictionary:@{@"ref_text": text, @"out": [audio.stringByDeletingPathExtension stringByAppendingString:@".trimmed.wav"]}];
     if (asr) req[@"asr_path"] = asr.localPath;
     [[OVWorker shared] request:req status:status progress:nil done:^(NSDictionary *data, NSString *error) {
         if (error) { done(error); return; }
@@ -41,7 +48,7 @@ void OVCloneMood(OVVoice *voice, NSString *mood, void (^status)(NSString *), voi
             [fm moveItemAtPath:trimmed toPath:audio error:nil];
         }
         NSMutableDictionary *m = [v.moods mutableCopy] ?: [NSMutableDictionary dictionary];
-        m[mood] = @{@"refText": data[@"ref_text"] ?: text, @"seconds": @([data[@"seconds"] doubleValue] ?: OVAudioDuration(audio))};
+        m[mood] = @{@"refText": data[spec ? @"ref_text" : @"text"] ?: text, @"seconds": @([data[@"seconds"] doubleValue] ?: OVAudioDuration(audio))};
         v.moods = m;
         [v save];
         done(nil);
@@ -142,17 +149,20 @@ static NSTimeInterval MoodRecordLimit(void) {
         BOOL has = [v hasMood:r.mood], mine = recording && [self.recordingMood isEqualToString:r.mood];
         NSString *secs = has ? OVFormatDuration([v.moods[r.mood][@"seconds"] doubleValue] ?: OVAudioDuration([v moodReferencePath:r.mood])) : nil;
         NSString *err = self.errors[r.mood];
+        // usable: the profile is made, or without OmniVoice the sample has its text (VoxCPM2 needs no more)
+        BOOL usable = [v moodReady:r.mood] || (has && ![OVSettings modelSpec] && [v.moods[r.mood][@"refText"] length]);
         r.state.stringValue = mine ? [NSString stringWithFormat:L(@"Recording… %@"), OVFormatDuration(self.recorder.currentTime)]
             : [self.cloning containsObject:r.mood] ? [NSString stringWithFormat:L(@"%@ · cloning…"), secs ?: @""]
             : err ? err
             : !has ? L(@"no sample")
-            : [v moodReady:r.mood] ? [NSString stringWithFormat:@"✓ %@", secs]
+            : usable ? [NSString stringWithFormat:@"✓ %@", secs]
             : [NSString stringWithFormat:L(@"%@ · not cloned yet"), secs];
-        r.state.textColor = OVColor(err ? OVRoleWarn : (!mine && has && [v moodReady:r.mood] && ![self.cloning containsObject:r.mood]) ? OVRoleOK : OVRoleMuted);
+        r.state.textColor = OVColor(err ? OVRoleWarn : (!mine && has && usable && ![self.cloning containsObject:r.mood]) ? OVRoleOK : OVRoleMuted);
         r.state.toolTip = err ?: v.moods[r.mood][@"refText"];
         r.play.hidden = !has;
-        r.play.image = [NSImage imageWithSystemSymbolName:has && p.playing && [p.currentPath isEqualToString:[v moodReferencePath:r.mood]] ? @"stop.fill" : @"play.fill"
-                                 accessibilityDescription:nil];
+        BOOL sounding = has && p.playing && [p.currentPath isEqualToString:[v moodReferencePath:r.mood]];
+        r.play.image = [NSImage imageWithSystemSymbolName:sounding ? @"stop.fill" : @"play.fill" accessibilityDescription:nil];
+        r.play.accessibilityLabel = [NSString stringWithFormat:sounding ? L(@"Stop: %@") : L(@"Listen: %@"), [self titleOf:r.mood]];
         // the trash keeps its place when there is nothing to remove, so the Record buttons stay in one column
         r.remove.alphaValue = has ? 1 : 0;
         r.record.title = mine ? L(@"Stop") : L(@"Record");

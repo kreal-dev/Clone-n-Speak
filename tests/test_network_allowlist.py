@@ -29,7 +29,7 @@ EXPECTED = {
     "worker.py": (4, "ECAPA fetch (cached only offline), Seed-VC download (explicit_download)"),
     "cns_separate.py": (8, "music-removal model download, started by the user (pinned HTTPS URL + sha256, https-only redirects)"),
     "cns_dfn.py": (4, "DeepFilterNet binary download, started by the user (pinned URL + sha256)"),
-    "OVAPIPage.m": (3, "the Quick start text shows shell commands for the local API (127.0.0.1); the page makes no network call"),
+    "OVAPIPage.m": (5, "the Quick start and OpenAI client examples show commands for the local API (127.0.0.1); the page makes no network call"),
     "cns_engines.py": (22, "pro-engine installs, started by the user: pinned HTTPS URLs (GitHub, Hugging Face) + sha256, "
                            "https-only redirects, uv/PyPI through the installer; also names edge-tts and yt-dlp as packages"),
     "cns_rvc.py": (1, "user-started voice-model download (fetch): https links only, cns_engines.download does the transfer; "
@@ -43,6 +43,7 @@ EXPECTED = {
                        "after cns_net.require_online(\"youtube\") and the rights confirmation; no cookies, no plugins"),
     "cns_edge.py": (12, "Edge TTS: sends the typed text to Microsoft's online voices (edge-tts, own process), "
                         "after cns_net.require_online(\"edge_tts\")"),
+    "OVNotify.m": (1, "notifications: the job kind name edge_tts (a long Edge take is speech too); no network code"),
     "cns_pins.py": (7, "generated pins: the requirement lines that name requests / edge-tts packages (no network code)"),
     "OVEngines.h": (2, "pro-engine manager API: names yt-dlp, and the local Unix-socket connect helper of the realtime engine"),
     "OVEngines.m": (5, "pro-engine manager: runs cns_engines.py and the pro job processes (the network kinds ask OVNetwork first); "
@@ -60,8 +61,8 @@ EXPECTED = {
     "OVBridge.h": (1, "Bridge's interface: one comment naming the tunnel program; no network code"),
     "OVYouTubeSheet.h": (1, "names yt-dlp in the API comment; the download runs through OVProRun (yt_import kind)"),
     "OVYouTubeSheet.m": (9, "YouTube import sheet: link check and yt-dlp version text; the download itself is the yt_import job (cns_ytdl.py)"),
-    "cns_api.py": (7, "local API / Bridge listeners on 127.0.0.1, server side only (no outgoing calls; one line keeps other programs "
-                      "off its port on Windows); it also owns the Bridge "
+    "cns_api.py": (10, "local API / Bridge listeners on 127.0.0.1, server side only (no outgoing calls; one line keeps other programs "
+                      "off its port on Windows; /v1/audio/speech peeks at its own connection to notice a client that hung up); it also owns the Bridge "
                       "tunnel program (the file name and path markers) so the tunnel ends with the server, only after OVBridge "
                       "verified it and only when the app sends tunnel_start"),
 }

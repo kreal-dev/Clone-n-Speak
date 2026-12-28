@@ -1,12 +1,17 @@
 #import <Cocoa/Cocoa.h>
+#import "OVIsolation.h"
 #import "OVPages.h"
+#import "OVShortcuts.h"
 #import "OVUI.h"
 #import "OVTheme.h"
 #import "OVLocale.h"
 #import "OVRuntime.h"
 #import "OVModels.h"
 #import "OVWorker.h"
+#import "OVVox.h"
 #import "OVStore.h"
+#import "OVDragOut.h"
+#import "OVNotify.h"
 #import "OVBatch.h"
 #import "OVPlugins.h"
 #import "OVPaths.h"
@@ -251,11 +256,13 @@
     OVModels *mm = [OVModels shared];
     NSColor *c = NSColor.tertiaryLabelColor;
     NSString *t;
-    NSString *model = mm.loraModel ? [NSString stringWithFormat:@"%@ + LoRA", mm.ttsModel.title] : mm.ttsModel.title;
+    BOOL vox = [OVVox selected];
+    OVModel *speech = vox ? mm.voxModel : mm.ttsModel, *lora = vox ? mm.voxLoRA : mm.loraModel;
+    NSString *model = lora ? [NSString stringWithFormat:@"%@ + LoRA", speech.title] : speech.title;
     if (rt.state == OVRuntimeInstalling) { t = L(@"Installing the engine…"); c = NSColor.systemBlueColor; }
     else if (rt.state == OVRuntimeChecking || rt.state == OVRuntimeUnknown) t = L(@"Looking for the engine…");
     else if (rt.state != OVRuntimeReady) { t = L(@"Engine not installed"); c = NSColor.systemOrangeColor; }
-    else if (!mm.ttsModel) { t = L(@"No model"); c = NSColor.systemOrangeColor; }
+    else if (!speech) { t = L(@"No model"); c = NSColor.systemOrangeColor; }
     else if (w.busy) { t = L(@"Working…"); c = NSColor.systemBlueColor; }
     else if (w.loadedModelPath) { t = [NSString stringWithFormat:L(@"%@ loaded"), model]; c = OVGreen(); }
     else { t = [NSString stringWithFormat:L(@"Ready · %@"), model]; c = OVGreen(); }
@@ -450,10 +457,22 @@ static NSScreen *OVScreenForFrame(NSRect f) {
     return NSScreen.mainScreen ?: NSScreen.screens.firstObject;
 }
 
-/// The default frame of the screen the window will appear on; the saved origin (OVWindowOrigin) is kept only when
-/// the whole window then fits on a connected screen, otherwise the window is centred on the main screen.
+/// Where and how large the person left the window (OVWindowFrame), when that still fits a connected screen; a frame that
+/// no longer fits is scaled down to the screen. Before the first resize: the default frame, at the remembered place.
 static NSRect OVInitialWindowFrame(void) {
-    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"OVWindowOrigin"];
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSString *saved = [d stringForKey:@"OVWindowFrame"];
+    if (saved.length) {
+        NSRect f = NSRectFromString(saved);
+        if (f.size.width >= 400 && f.size.height >= 300) {
+            for (NSScreen *s in NSScreen.screens) if (NSContainsRect(s.visibleFrame, f)) return f;
+            NSRect vis = (NSScreen.mainScreen ?: NSScreen.screens.firstObject).visibleFrame;
+            f.size = NSMakeSize(MIN(f.size.width, vis.size.width), MIN(f.size.height, vis.size.height));
+            f.origin = NSMakePoint(MAX(NSMinX(vis), MIN(f.origin.x, NSMaxX(vis) - f.size.width)), MAX(NSMinY(vis), MIN(f.origin.y, NSMaxY(vis) - f.size.height)));
+            return f;
+        }
+    }
+    saved = [d stringForKey:@"OVWindowOrigin"];
     if (saved.length) {
         NSPoint o = NSPointFromString(saved);
         for (NSScreen *s in NSScreen.screens) {
@@ -471,6 +490,7 @@ static NSRect OVInitialWindowFrame(void) {
 @property OVContent *content;
 @property BOOL autoSwitch;
 @property BOOL closedWithWork;   // the last window was closed while background work ran
+@property OVNotify *notices;
 @end
 
 static void OVRedrawTree(NSView *v) {
@@ -480,6 +500,30 @@ static void OVRedrawTree(NSView *v) {
 }
 
 @implementation AppDelegate
+
+/// Voice folders are named after their voices: at launch, when the app comes back to the front, and after the tasks that
+/// were reading them.
+- (void)watchVoiceFolders {
+    OVVoices *voices = OVVoices.shared;
+    voices.busy = ^BOOL {
+        if (OVWorker.shared.busy) return YES;
+        for (OVJob *j in OVJobs.shared.all) if (j.active && j.lane == OVJobLaneCompute) return YES;
+        return NO;
+    };
+    OVJobs.shared.prepareRequest = ^NSDictionary *(NSDictionary *request) { return [OVVoices.shared relocate:request]; };
+    [voices reload];
+    [voices tidy];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+        [voices reload];   // folders dragged in or renamed in Finder
+        [voices tidy];
+    }];
+    void (^idle)(NSNotification *) = ^(NSNotification *note) {
+        // after the callbacks of the task that just ended: they still hold its paths
+        dispatch_async(dispatch_get_main_queue(), ^{ if (!voices.busy() && voices.needsTidy) [voices tidy]; });
+    };
+    for (NSNotificationName name in @[OVJobsDidChangeNotification, OVWorkerDidChangeNotification])
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:idle];
+}
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     [OVSettings registerDefaults];
@@ -496,8 +540,20 @@ static void OVRedrawTree(NSView *v) {
     }];
     [OVPaths migrateFromLegacy];
     [self migrateOldVoice];
-    [[OVVoices shared] reload];
+    [self watchVoiceFolders];
     [[OVHistory shared] reload];
+    [OVDragOut setFolder:[[OVPaths support] stringByAppendingPathComponent:@"dragged"]];
+    [OVDragOut cleanUp];
+    [NSNotificationCenter.defaultCenter addObserverForName:OVHistoryDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) { [OVDragOut cleanUp]; }];
+    [OVPlayer shared].describe = ^NSDictionary *(NSString *path) {   // what Control Center says: the text and the voice
+        for (OVGeneration *g in [OVHistory shared].all) {
+            if (![path isEqualToString:g.path] && ![path isEqualToString:g.exportedPath] && ![path isEqualToString:g.originalPath]) continue;
+            NSString *t = [[g.text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
+            if (t.length > 80) t = [[t substringToIndex:NSMaxRange([t rangeOfComposedCharacterSequenceAtIndex:79])] stringByAppendingString:@"…"];
+            return @{@"title": t, @"artist": g.voiceName ?: @""};
+        }
+        return nil;
+    };
     [OVJobs registerBuiltinKinds];
     [OVProKit registerKinds];
     [OVSeparatorPage sweepInputFolder];
@@ -505,8 +561,11 @@ static void OVRedrawTree(NSView *v) {
     [OVAPI.shared startIfEnabled];
     OVBatchRegister();
     [OVPlugins shared];   // registers the plugin job kind
+    [self startNotices];  // before jobsChanged: the last task is reported before the app may quit
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(jobsChanged:) name:OVJobsDidChangeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(jobsChanged:) name:OVModelsDidChangeNotification object:nil];   // a download too
     [self buildMenu];
+    [self watchSpace];
     [self buildWindow];
 
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -703,16 +762,28 @@ static void OVWriteSnapshot(NSView *v, NSString *file) {
     self.autoSwitch = NO;
     if (OVEverythingReady()) { [self show:@"synth"]; return; }
 
-    // Nothing usable found: fetch it right away, progress is shown on the setup page.
-    if (![NSUserDefaults.standardUserDefaults boolForKey:@"autoSetup"]) return;
-    if (st == OVRuntimeMissing) [[OVRuntime shared] install];
-    OVModels *mm = [OVModels shared];
-    if (!mm.ttsModel) {
-        BOOL busy = NO;
-        for (OVModel *m in [mm modelsOfKind:OVModelTTS]) busy |= m.downloading;
-        for (OVModel *m in [mm modelsOfKind:OVModelTTS])
-            if (m.recommended && !busy) [mm download:m];
+    // The engine is fetched right away, progress is shown on the setup page. The model is the person's choice: the Speech page
+    // offers those that speak the language of the text.
+    if (st == OVRuntimeMissing) {
+        if ([NSUserDefaults.standardUserDefaults boolForKey:@"autoSetup"]) [[OVRuntime shared] install];
+        return;
     }
+    if (![OVModels shared].ttsModel) [self show:@"synth"];
+}
+
+/// Long work that ends while the app is in the background is said by macOS; a click opens its page.
+- (void)startNotices {
+    __weak AppDelegate *w = self;
+    OVSystemNotices *center = [[OVSystemNotices alloc] initWithOpen:^(NSString *page) {
+        AppDelegate *s = w;
+        s.closedWithWork = NO;
+        s.autoSwitch = NO;
+        [s show:page];
+        if (s.window.isMiniaturized) [s.window deminiaturize:nil];
+        [s.window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    }];
+    if (center) self.notices = [[OVNotify alloc] initWithJobs:OVJobs.shared center:center];
 }
 
 - (void)uiLanguageChanged {
@@ -731,8 +802,16 @@ static void OVWriteSnapshot(NSView *v, NSString *file) {
 }
 
 - (void)windowDidMove:(NSNotification *)n {
-    if (n.object != self.window) return;
+    if (n.object != self.window || NSProcessInfo.processInfo.environment[@"OV_DATA_DIR"]) return;
     [NSUserDefaults.standardUserDefaults setObject:NSStringFromPoint(self.window.frame.origin) forKey:@"OVWindowOrigin"];
+    if ([NSUserDefaults.standardUserDefaults stringForKey:@"OVWindowFrame"].length) [self keepWindowFrame];
+}
+- (void)windowDidEndLiveResize:(NSNotification *)n { [self keepWindowFrame]; }
+- (void)windowDidResize:(NSNotification *)n { if (n.object == self.window && self.window.visible && !self.window.inLiveResize) [self keepWindowFrame]; }   // zoom, tiling
+- (void)keepWindowFrame {
+    if (self.window.styleMask & NSWindowStyleMaskFullScreen) return;   // a full screen is not a size to come back to
+    if (NSProcessInfo.processInfo.environment[@"OV_DATA_DIR"] || NSProcessInfo.processInfo.environment[@"OV_SNAPSHOT_DIR"]) return;   // a test run
+    [NSUserDefaults.standardUserDefaults setObject:NSStringFromRect(self.window.frame) forKey:@"OVWindowFrame"];
 }
 
 - (void)buildWindow {
@@ -764,10 +843,10 @@ static void OVWriteSnapshot(NSView *v, NSString *file) {
     self.window.toolbar = tb;
     self.window.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
     self.window.delegate = self;
-    // Opens at a size derived from the screen on every launch; only the position is remembered.
+    // The first launch opens at a size derived from the screen; later the window comes back as it was left.
     NSRect frame = OVInitialWindowFrame();
     NSRect vis = OVScreenForFrame(frame).visibleFrame;
-    self.window.contentMinSize = NSMakeSize(MIN(820, vis.size.width - 16), MIN(560, vis.size.height - 16));
+    self.window.contentMinSize = NSMakeSize(MIN(780, vis.size.width - 16), MIN(480, vis.size.height - 16));
     [self.window setFrame:frame display:NO];
     [self.window makeKeyAndOrderFront:nil];
     [split.splitView setPosition:236 ofDividerAtIndex:0];
@@ -822,7 +901,21 @@ static void OVWriteSnapshot(NSView *v, NSString *file) {
     [edit addItemWithTitle:L(@"Select All") action:@selector(selectAll:) keyEquivalent:@"a"];
     [edit addItem:NSMenuItem.separatorItem];
     [edit addItemWithTitle:L(@"Stress Mark") action:@selector(toggleStress:) keyEquivalent:@"'"];
+    [edit addItemWithTitle:L(@"Find") action:@selector(menuFind:) keyEquivalent:@"f"].target = self;
     editItem.submenu = edit;
+
+    NSMenuItem *speechItem = [bar addItemWithTitle:L(@"Speech") action:nil keyEquivalent:@""];
+    NSMenu *speech = [[NSMenu alloc] initWithTitle:L(@"Speech")];
+    [speech addItemWithTitle:L(@"Speak") action:@selector(menuSpeak:) keyEquivalent:@"\r"].target = self;
+    [speech addItemWithTitle:L(@"Stop") action:@selector(menuStop:) keyEquivalent:@"."].target = self;
+    [speech addItem:NSMenuItem.separatorItem];
+    [speech addItemWithTitle:L(@"Save as…") action:@selector(menuSaveAs:) keyEquivalent:@"s"].target = self;
+    [speech addItemWithTitle:L(@"Subtitles…") action:@selector(menuSubtitles:) keyEquivalent:@"e"].target = self;
+    [speech addItem:NSMenuItem.separatorItem];
+    NSMenuItem *space = [speech addItemWithTitle:L(@"Play or Pause") action:@selector(menuPlay:) keyEquivalent:@" "];
+    space.keyEquivalentModifierMask = 0;
+    space.target = self;
+    speechItem.submenu = speech;
 
     NSMenuItem *viewItem = [bar addItemWithTitle:L(@"View") action:nil keyEquivalent:@""];
     NSMenu *view = [[NSMenu alloc] initWithTitle:L(@"View")];
@@ -869,7 +962,54 @@ static void OVWriteSnapshot(NSView *v, NSString *file) {
     NSApp.mainMenu = bar;
 }
 
+#pragma mark Keyboard commands (P5)
+
+/// The speech page when it is the one on screen and no sheet covers it.
+- (nullable OVSynthPage *)speechPage {
+    NSViewController *vc = self.content.current;
+    return [vc isKindOfClass:OVSynthPage.class] && vc.view.window && !vc.view.window.attachedSheet ? (OVSynthPage *)vc : nil;
+}
+
+static SEL OVPageAction(SEL menu) {
+    return menu == @selector(menuSpeak:) ? @selector(synthesize:) : menu == @selector(menuStop:) ? @selector(stop:)
+         : menu == @selector(menuSaveAs:) ? @selector(saveAs:) : menu == @selector(menuSubtitles:) ? @selector(showSubtitles:) : NULL;
+}
+
+/// Space: only in the main window, with the focus outside texts and controls, and with something to play.
+- (BOOL)canPlayFromKeyboard {
+    NSWindow *w = NSApp.keyWindow;
+    if (!w || w != self.content.view.window || w.attachedSheet || !OVSpaceIsForPlayer(w.firstResponder)) return NO;
+    if (OVLivePlayer.shared.playing) return NO;   // a take that sounds while it is made is not the player's to interrupt
+    return [OVPlayer shared].canToggle || [[self speechPage] allows:@selector(playShownTake:)];
+}
+
+- (void)menuSpeak:(id)s { [[self speechPage] synthesize:s]; }
+- (void)menuStop:(id)s { [[self speechPage] stop:s]; }
+- (void)menuSaveAs:(id)s { [[self speechPage] saveAs:s]; }
+- (void)menuSubtitles:(id)s { [[self speechPage] showSubtitles:s]; }
+- (void)menuPlay:(id)s { if ([OVPlayer shared].canToggle) [[OVPlayer shared] remoteToggle]; else [[self speechPage] playShownTake:s]; }
+- (void)menuFind:(id)s {
+    NSView *field = OVSearchFieldIn(self.content.current.view);
+    [field scrollRectToVisible:field.bounds];
+    [field.window makeFirstResponder:field];
+}
+
+/// Plain space never reaches the menu from a focused view by itself, so it is caught here.
+- (void)watchSpace {
+    __weak AppDelegate *w = self;
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
+        BOOL plain = !(e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift));
+        if (e.keyCode != 49 || !plain || e.isARepeat || e.window != NSApp.keyWindow || ![w canPlayFromKeyboard]) return e;
+        [w menuPlay:nil];
+        return nil;
+    }];
+}
+
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    SEL a = item.action;
+    if (OVPageAction(a)) return [[self speechPage] allows:OVPageAction(a)];
+    if (a == @selector(menuPlay:)) return [self canPlayFromKeyboard];
+    if (a == @selector(menuFind:)) return !self.content.view.window.attachedSheet && OVSearchFieldIn(self.content.current.view) != nil;
     if (item.action == @selector(pickTheme:))
         item.state = [[OVLocale themeSetting] isEqualToString:item.representedObject] ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(pickUILanguage:))
@@ -886,6 +1026,7 @@ static void OVWriteSnapshot(NSView *v, NSString *file) {
 /// they go on in the background with the Dock icon, and a click on it opens the window again.
 /// Work that keeps the app alive without a window. 8.6 adds the local API ([OVAPI shared].enabled) here.
 - (BOOL)hasBackgroundWork {
+    for (OVModel *m in [OVModels shared].all) if (m.downloading) return YES;
     return OVJobs.shared.activeCount > 0 || OVAPI.shared.enabled;
 }
 
@@ -898,7 +1039,10 @@ static void OVWriteSnapshot(NSView *v, NSString *file) {
 - (void)jobsChanged:(NSNotification *)n {
     if (!self.closedWithWork || self.window.isVisible || self.window.isMiniaturized || [self hasBackgroundWork]) return;
     for (NSWindow *w in NSApp.windows) if (w.isVisible && w.canBecomeMainWindow) return;
-    [NSApp terminate:nil];
+    // a moment for the notification of that last task to be handed to the system
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (self.closedWithWork && !self.window.isVisible && ![self hasBackgroundWork]) [NSApp terminate:nil];
+    });
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)visible {
@@ -932,6 +1076,7 @@ static void OVWriteSnapshot(NSView *v, NSString *file) {
 @end
 
 int main(int argc, const char *argv[]) {
+    OVIsolateDefaultsIfNeeded();   // before anything reads or writes a setting
     signal(SIGPIPE, SIG_IGN); // writing to a worker that has just died must raise an exception, not kill the app
     @autoreleasepool {
         NSApplication *app = NSApplication.sharedApplication;

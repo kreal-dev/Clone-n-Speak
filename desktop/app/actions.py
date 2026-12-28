@@ -1,5 +1,6 @@
 """Everything the interface can ask for. Each public method of Actions named op_<group>_<what> answers
 POST /api/call {"op": "<group>.<what>", ...}; what takes long becomes a task (jobs.py) and answers with its id."""
+import functools
 import json
 import os
 import plistlib
@@ -9,19 +10,23 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 
+import clitool
 import jobs as J
 import models as M
+import notify
 import runtime
-from store import (DEFAULTS, ENGINE, MOODS, ROOT, SOURCES, WINDOWS, History, Settings, Voices, folder, outputs, read_json, size_of, support,
-                   trash, wav_seconds, write_json)
+from store import (DEFAULTS, ENGINE, MOODS, ROOT, SOURCES, WINDOWS, History, Settings, Voices, folder, outputs, read_json, size_of, strings, support,
+                   trash, wav_seconds, write_json, without_mood_layer, add_emotion)
 
 for _p in (SOURCES, ENGINE):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 import cns_core as core  # noqa: E402
 import media  # noqa: E402
+import pro  # noqa: E402
 
 core._read_other = media.read_any
 os.environ.setdefault("CNS_BIN_DIR", folder("bin"))
@@ -29,6 +34,8 @@ os.environ.setdefault("CNS_BIN_DIR", folder("bin"))
 import cns_analyze  # noqa: E402
 import cns_batch  # noqa: E402
 import cns_check  # noqa: E402
+import cns_emotion  # noqa: E402
+import cns_dataset  # noqa: E402
 import cns_dfn  # noqa: E402
 import cns_formant  # noqa: E402
 import cns_fx  # noqa: E402
@@ -40,6 +47,26 @@ with open(os.path.join(SOURCES, "Info.plist"), "rb") as _f:
     VERSION = plistlib.load(_f)["CFBundleShortVersionString"]  # one version for every system
 AUDIO = (".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".opus", ".wma", ".aif", ".aiff", ".mp4", ".mov", ".mkv", ".webm", ".avi")
 from studio import Realtime, Studio  # noqa: E402  (needs Sources and desktop/engine on the path)
+
+# everything of the app in its folder, for "Delete all app data": only these names, the folder may be one the user chose
+APP_DATA = ("voices", "training", "presets", "rvc", "engines", "plugins", "plugins-data", "runtime", "python", "uv-cache", "jobs", "models", "logs",
+            "api", "bridge", "bin", "tmp", "settings.json", "plugins.json", "plugins-included.json", "api-key.json", "custom-models.json", "model-places.json", "app.log")
+STAMP = r"\d{4}-\d\d-\d\d \d\d\.\d\d\.\d\d"   # how the app names a take and a batch folder
+LOG_LIMIT = 1 << 20
+
+
+def _unlink_junctions(path):
+    """Before a folder of ours goes to the bin: a Windows junction inside it is removed as a link, so nothing it points to can go along."""
+    if not WINDOWS or pro.is_link(path) or not os.path.isdir(path):
+        return
+    with os.scandir(path) as entries:
+        for e in entries:
+            if pro.is_link(e.path):
+                if os.path.isdir(e.path):
+                    pro.unlink(e.path)
+            elif e.is_dir(follow_symlinks=False):
+                _unlink_junctions(e.path)
+
 
 _here = threading.local()  # the task whose thread is running: the cns_* modules report progress to it
 
@@ -73,14 +100,33 @@ def local(fn):
     return run
 
 
+def holding_voices(op):
+    """Voice folders keep their names while this runs: it holds paths into them."""
+    @functools.wraps(op)
+    def run(self, *args, **kwargs):
+        with self.voices.held():
+            return op(self, *args, **kwargs)
+    return run
+
+
 class Actions(Studio):
     def __init__(self, emit):
         self.emit = emit
         self.settings = Settings()
         self.voices, self.history, self.models = Voices(), History(self.settings), M.Models(self.settings)
-        self.logs = []
+        self.logs, self._log_lock = [], threading.Lock()
+        self.log_path = os.path.join(folder("logs"), "app.log")
+        self.quitting = self.wiped = False
+        self.done = threading.Event()   # set by quit() when there is no window to close
         self.engine = J.Engine(self.settings, self.settings.ui_language, lambda: self.emit("engine", self.engine_state()), self.log)
         self.jobs = J.Jobs(emit)
+        self.focused, self._noticed = False, set()   # is the window in front: the page says so
+        self.jobs.listeners.append(self._notice)
+        self.jobs.snapshot = self.voices.snapshot
+        self.voices.busy = lambda: bool(self.jobs.active())
+        self.voices.tidy()  # folders are named after their voices
+        self._voice_folders = dict(self.voices.folders)
+        self.jobs.listeners.append(self._tidy_after)
         self.recorder = None
         self.window = self.report = self.on_report = None
         self.runtime, self.realtime = runtime.Runtime(self), Realtime(self)
@@ -93,6 +139,7 @@ class Actions(Studio):
         from plugins import Plugins
         self.plugins, self.bridge = Plugins(self), Bridge(self)
         self.api = LocalApi(self)
+        clitool.refresh()
         threading.Thread(target=self._warm, daemon=True).start()
 
     @staticmethod
@@ -105,12 +152,28 @@ class Actions(Studio):
         fn = getattr(self, "op_" + str(op).replace(".", "_"), None)
         if fn is None:
             raise ValueError("Unknown action: %s" % op)
-        return fn(**args)
+        J.calling.args = args   # a task submitted by this call shows them as its parameters
+        try:
+            return fn(**args)
+        finally:
+            J.calling.args = None
 
     def log(self, line):
-        if line:
-            self.logs.append(time.strftime("%H:%M:%S ") + line)
+        if not line or self.wiped:
+            return
+        line = time.strftime("%H:%M:%S ") + line
+        with self._log_lock:
+            self.logs.append(line)
             del self.logs[:-1500]
+            try:
+                if os.path.isfile(self.log_path) and os.path.getsize(self.log_path) > LOG_LIMIT:
+                    os.replace(self.log_path, self.log_path + ".1")
+                os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+                with open(self.log_path, "a", encoding="utf-8", errors="replace") as f:
+                    f.write(time.strftime("%Y-%m-%d ") + line + "\n")
+            except OSError:
+                pass
+        self.emit("log", line)
 
     # ------------------------------------------------------------ state
     def engine_state(self):
@@ -131,8 +194,8 @@ class Actions(Studio):
 
     @staticmethod
     def _vox_languages():
-        import vox_engine
-        return list(vox_engine.LANGUAGES)
+        import cns_vox
+        return list(cns_vox.LANGUAGES)
 
     def op_hardware(self):
         """Graphics card and memory, asked from the driver: the engine itself may not be running."""
@@ -156,6 +219,7 @@ class Actions(Studio):
         old = dict(self.settings.data)
         if values.get("hfEndpoint") and not values["hfEndpoint"].startswith("https://"):
             raise ValueError("The mirror address must start with https://")
+        values = {k: v for k, v in values.items() if k != "runtimePath"}   # only runtime.use: it is checked first
         self.settings.update(values)
         changed = {k for k in values if old.get(k) != self.settings.data.get(k)}
         if changed & {"device", "hfCacheDir", "offline", "uiLanguage"} and not self.engine.busy:
@@ -163,7 +227,7 @@ class Actions(Studio):
         if changed & {"apiEnabled", "apiPort"}:
             self.api.apply()
         self.emit("settings", self.settings.data)
-        if changed & {"hfCacheDir", "ttsModel", "voxModel", "asrModel", "lora", "voxLora"}:
+        if changed & {"hfCacheDir", "modelFolders", "moreModel", "ttsModel", "voxModel", "asrModel", "lora", "voxLora"}:
             self.emit("models", self.op_models_list())
         if "outputsDir" in changed:
             self.emit("history", self.history.all())
@@ -173,10 +237,56 @@ class Actions(Studio):
         self.settings.apply_mood(mood)
         self.emit("settings", self.settings.data)
 
-    def op_window_show(self):
+    def op_window_focus(self, active):
+        self.focused = bool(active)
+        if self.focused:  # voice folders dragged in or renamed by hand
+            moved = self.voices.tidy()
+            self.voices.scan()
+            if moved or self.voices.folders != self._voice_folders:
+                self._voices_changed()
+
+    def _notice(self, job):
+        """Long work that ended while the window is not in front."""
+        if job.origin != "app" or job.state not in ("done", "failed") or (job.id, job.finished) in self._noticed:
+            return
+        if job.kind == "download" and not job.lane.startswith("download-"):
+            return   # only a model of the Models page has a lane of its own; other downloads say nothing, as on a Mac
+        self._noticed.add((job.id, job.finished))
+        name = next((m["title"] for m in self.models.all() if m["id"] == job.request), job.title) if job.kind == "download" else job.title
+        said = strings(self.settings.ui_language())
+        notice = notify.judge(job.kind, job.state, (job.finished or 0) - (job.started or 0), self.focused, name, said.get(job.error, job.error))
+        if notice:
+            notify.post(said.get(notice[0], notice[0]), notice[1], notice[2], env=runtime.clean_env(), log=self.log, clicked=self.op_window_show)
+
+    def op_cli_view(self):
+        return clitool.view()
+
+    def op_cli_install(self):
+        if not self.runtime.ready():
+            raise ValueError("Install the engine on the Setup page first.")
+        clitool.install(runtime.python())
+        return clitool.view()
+
+    def op_window_show(self, page=None):
+        if page in notify.PAGES:
+            self.emit("go", page)
         if self.window is not None:
             self.window.restore()
             self.window.show()
+
+    def op_window_minimize(self):
+        if self.window is not None:
+            self.window.minimize()
+
+    def op_window_quit(self):
+        threading.Timer(0.3, self.quit).start()   # the page gets its answer first
+
+    def quit(self):
+        self.quitting = True
+        if self.window is not None:
+            self.window.destroy()
+        else:
+            self.done.set()
 
     def op_selftest_report(self, **report):
         if self.on_report:
@@ -240,7 +350,13 @@ class Actions(Studio):
         webbrowser.open(url)
 
     # ------------------------------------------------------------ voices
+    def _tidy_after(self, job):
+        """A rename that waited for the task to end."""
+        if job.state not in J.ACTIVE and self.voices.tidy():
+            self._voices_changed()
+
     def _voices_changed(self):
+        self._voice_folders = dict(self.voices.folders)
         self.emit("voices", self.voices.all())
         self.api.catalog_changed()
 
@@ -254,6 +370,8 @@ class Actions(Studio):
         if ch.get("language") == "":
             ch["language"] = None
         self.voices.edit(id, **ch)
+        if name is not None:
+            self.voices.tidy()
         self._voices_changed()
 
     def op_voices_delete(self, id):
@@ -267,12 +385,13 @@ class Actions(Studio):
         self._voices_changed()
         return n
 
+    @holding_voices
     def op_voices_sample(self, id, path):
         """A new recording becomes the voice's sample; the old profile no longer matches it."""
         dst, tmp = self.voices.path(id, "reference.wav"), self.voices.path(id, "new.wav")
         wav, _ = core.read_audio(path, sr=core.SR, max_seconds=5400)
         core.write_audio(tmp, wav, core.SR)
-        for f in ("prompt.npz", "reference.orig.wav", "reference.print.npy", "preview.wav"):
+        for f in ("prompt.npz", "reference.orig.wav", "reference.print.npy", "preview.wav", "studio.json", "studio.wav", "studio.npz"):
             if os.path.exists(self.voices.path(id, f)):
                 os.remove(self.voices.path(id, f))
         os.replace(tmp, dst)
@@ -280,6 +399,7 @@ class Actions(Studio):
         self.voices.edit(id, seconds=len(wav) / core.SR, refText="", accented=False, design=None)
         self._voices_changed()
 
+    @holding_voices
     def op_voices_trim(self, id, start, end):
         ref, orig = self.voices.path(id, "reference.wav"), self.voices.path(id, "reference.orig.wav")
         wav, sr = core.read_audio(ref)
@@ -292,6 +412,7 @@ class Actions(Studio):
         self.voices.edit(id, seconds=len(cut) / sr)
         self._voices_changed()
 
+    @holding_voices
     def op_voices_restore(self, id):
         os.replace(self.voices.path(id, "reference.orig.wav"), self.voices.path(id, "reference.wav"))
         self.voices.edit(id, seconds=wav_seconds(self.voices.path(id, "reference.wav")))
@@ -299,6 +420,48 @@ class Actions(Studio):
 
     def op_voices_forget(self, id):
         self.voices.forget_adaptations(id)
+        self._voices_changed()
+
+    def op_voices_clips(self, id):
+        """What can be heard again: the clone's test phrase and the phrase each language was learned on."""
+        pre = self.voices.path(id, "preview.wav")
+        adapted = {f[8:-4]: self.voices.path(id, f) for f in os.listdir(self.voices.path(id)) if re.fullmatch(r"adapted-[a-z]{2,3}\.wav", f)}
+        return {"preview": pre if os.path.isfile(pre) else None, "adapted": adapted}
+
+    def _training_base(self, id, language):
+        if not re.fullmatch(r"[a-z]{2,3}", str(language)):
+            raise ValueError("Unknown language")
+        return self.voices.path(id, "adapted-" + language)
+
+    def op_voices_rounds(self, id, language):
+        """The rounds of the last training, with the sample of each; kept is the round the voice speaks from (0: the original)."""
+        base = self._training_base(id, language)
+        info = read_json(base + ".json", {})
+        ref = self.voices.path(id, "reference.wav")
+        rows = []
+        for h in info.get("history") or []:
+            sample = "%s.r%d.wav" % (base, h["round"]) if h["round"] else ref
+            rows.append({"round": h["round"], "pronunciation": h["pronunciation"], "likeness": h["likeness"], "sample": sample if os.path.isfile(sample) else None})
+        return {"rows": rows, "kept": (info.get("trained") or {}).get("round", 0), "original": ref}
+
+    def op_voices_train_use(self, id, language, round):
+        """Speak this language from a round's sample; 0 goes back to the original one."""
+        base, n = self._training_base(id, language), int(round)
+        info = read_json(base + ".json", {})
+        if n:
+            pick = next((h for h in info.get("history") or [] if h["round"] == n), None)
+            if not pick or not os.path.isfile("%s.r%d.npz" % (base, n)):
+                raise ValueError("The files are not there any more.")
+            for ext in (".npz", ".wav"):
+                if os.path.isfile("%s.r%d%s" % (base, n, ext)):
+                    shutil.copyfile("%s.r%d%s" % (base, n, ext), base + ext)
+            info["trained"] = {"pronunciation": pick["pronunciation"], "likeness": pick["likeness"], "round": n}
+        else:
+            for ext in (".npz", ".wav"):
+                if os.path.exists(base + ext):
+                    os.remove(base + ext)
+            info.pop("trained", None)
+        write_json(base + ".json", info)
         self._voices_changed()
 
     def op_voices_check(self, id):
@@ -320,6 +483,14 @@ class Actions(Studio):
                 job.say(e["msg"])
             elif k == "progress":
                 job.progress(e["value"])
+            elif k == "design":
+                cards = self.op_design_list()
+                now = next((c for c in cards["cards"] if c["id"] == self.settings["designedId"]), None)
+                fresh = next((c for c in cards["cards"] if c["id"] == e["card"]), {})
+                # only a voice of the words in the field: one the API asked for leaves the page's choice alone
+                if fresh.get("description") == cards["description"] and (not now or now.get("description") != cards["description"]):
+                    self.settings.update({"designedId": e["card"]})
+                self.emit("design", {})
             elif k == "chunk":
                 self.emit("chunk", {"job": job.id, "sr": e["sr"], "pcm": e["pcm"]})
             elif k in ("train", "transcript"):
@@ -332,7 +503,10 @@ class Actions(Studio):
         job.check()
         if req.get("low_memory") is None:
             req["low_memory"] = self.low_memory()
-        return self.engine.request(req, self._follow(job))
+        req["studio"] = self.settings["studioSound"]
+        if req.get("cmd") == "synth" and req.get("engine") != "more" and self.models.path("voxcpm2"):  # moods of a narrator and 48 kHz (cns_studio)
+            req.setdefault("vox_model", {"path": self.models.path("voxcpm2")})
+        return self.engine.request(self.voices.relocate(req, getattr(job, "folders", {})), self._follow(job))
 
     def low_memory(self):
         """One model at a time: the setting, else on cards under 10 GB."""
@@ -374,7 +548,8 @@ class Actions(Studio):
         p = self.models.path(kind)
         if not p:
             raise ValueError({"asr": "Speech recognition model (Whisper) is not installed. Download it on the Models page.",
-                              "voxcpm2": "VoxCPM2 is not installed. Download it on the Models page."}.get(
+                              "voxcpm2": "VoxCPM2 is not installed. Download it on the Models page.",
+                              "more": "This model is not installed. Download it on the Models page."}.get(
                 kind, "The OmniVoice model isn’t downloaded."))
         if not self.runtime.ready():
             raise ValueError("Install the engine on the Setup page first.")
@@ -398,11 +573,14 @@ class Actions(Studio):
         if omni:
             res = self.ask(job, {"cmd": "clone", "audio": ref, "out": self.voices.path(vid, "prompt.npz"), "ref_text": text, "asr_path": asr,
                                  "language": language or "auto", "model": self.spec("omnivoice")})
-        else:  # VoxCPM2 alone needs the sample and its text, no profile
+        elif asr:  # VoxCPM2 alone needs the sample and its text, no profile; a long recording is cut to its best seconds
+            res = self.ask(job, {"cmd": "vox_sample", "audio": ref, "out": self.voices.path(vid, "reference.trimmed.wav"),
+                                 "ref_text": text.strip(), "check_text": True, "asr_path": asr, "language": language or "auto"})
+            res["ref_text"] = res.get("text") or text.strip()  # "text": Whisper wrote it down
+        else:  # without Whisper nothing can be cut: only a short recording with its typed text
+            if wav_seconds(ref) > 20:
+                raise ValueError("The sample is long. Download Whisper on the Models page, or cut it to 20 s with Trim.")
             res = {"ref_text": text.strip(), "language": language}
-            if not res["ref_text"]:
-                got = self.ask(job, {"cmd": "transcribe", "audio": ref, "language": language or "auto", "asr_path": asr})
-                res = {"ref_text": got["text"], "language": got.get("language"), "readings": got.get("readings")}
         if res.get("trimmed"):
             orig = self.voices.path(vid, "reference.orig.wav")
             os.replace(ref, orig) if not os.path.exists(orig) else os.remove(ref)
@@ -425,6 +603,7 @@ class Actions(Studio):
             out["preview"] = pre
         return out
 
+    @holding_voices
     def op_voices_from_take(self, path, name, text, language=None, design=None):
         """A designed voice (or any take) becomes a voice of its own."""
         path = self.own_file(path)
@@ -455,30 +634,41 @@ class Actions(Studio):
         return self.jobs.submit("train", "%s · %s" % (v["name"], language), run).id
 
     # moods
+    @holding_voices
     def op_moods_set(self, id, mood, path, text=""):
         if mood not in MOODS:
             raise ValueError("Unknown mood")
         wav, _ = core.read_audio(path, sr=core.SR, max_seconds=5400)
         if len(wav) < core.SR:
             raise ValueError("The recording is too short")
+        omni, asr = self.models.path("omnivoice"), self.models.path("asr")
+        long_sample = not omni and len(wav) > 20 * core.SR  # VoxCPM2 alone: cut here, OmniVoice cuts when it clones
+        if not asr and not text:
+            raise ValueError("Download Whisper on the Models page: it writes down what each mood sample says.")
+        if long_sample and not asr:
+            raise ValueError("The sample is long. Download Whisper on the Models page, or cut it to 20 s with Trim.")
         dst = self.voices.path(id, "moods", mood + ".wav")
         core.write_audio(dst, wav, core.SR)
+        for ext in (".orig.wav", ".studio.json", ".studio.wav", ".studio.npz"):  # of the recording replaced just now
+            if os.path.exists(dst[:-4] + ext):
+                os.remove(dst[:-4] + ext)
         if os.path.exists(dst[:-4] + ".npz"):
             os.remove(dst[:-4] + ".npz")
         moods = dict(self.voices.meta(id).get("moods") or {})
         moods[mood] = {"refText": text, "seconds": len(wav) / core.SR}
         self.voices.edit(id, moods=moods)
         self._voices_changed()
-        omni, asr, v = self.models.path("omnivoice"), self.models.path("asr"), self.voices.view(id)
-        if not asr and not text:
-            raise ValueError("Download Whisper on the Models page: it writes down what each mood sample says.")
+        v = self.voices.view(id)
 
         def run(job):
             base = {"audio": dst, "asr_path": asr, "language": v["language"] or "auto"}
             if omni:
                 res = self.ask(job, dict(base, cmd="clone", out=dst[:-4] + ".npz", ref_text=text, check_text=False, model=self.spec("omnivoice")))
+            elif long_sample or not text:
+                res = self.ask(job, dict(base, cmd="vox_sample", out=dst[:-4] + ".trimmed.wav", ref_text=text))
+                res["ref_text"] = res.get("text") or text  # "text": Whisper wrote it down
             else:
-                res = {"ref_text": text or self.ask(job, dict(base, cmd="transcribe"))["text"]}
+                res = {"ref_text": text}
             if res.get("trimmed"):
                 os.replace(res["trimmed"], dst)
             moods = dict(self.voices.meta(id).get("moods") or {})
@@ -541,21 +731,36 @@ class Actions(Studio):
         """Everything the Speech page shows, as an engine request."""
         s = self.settings
         engine = engine or s["engine"]
+        if engine == "more":
+            return self.more_request(text, voice_id, language, overrides)
         params = s.params()
         params.update(overrides or {})
         mood = s["styleMood"]
         req = {"cmd": "synth", "engine": engine, "text": text, "language": language, "params": params, "model": self.spec(engine)}
         own = None
+        if "\u0301" in unicodedata.normalize("NFD", req["text"]) and self.models.path("asr"):
+            req["asr_path"] = self.models.path("asr")   # a stress placed by hand is listened to afterwards
         if voice_id:
             v = self.voices.view(voice_id)
             if not v["reference"]:
                 raise ValueError("This recording’s voice was deleted or isn’t ready")
-            own = self.voices.mood_spec(voice_id, mood)
+            own = self.voices.mood_spec(voice_id, mood, language, s["adaptAccent"])
             req["voice"] = own or self.voices.spec(voice_id, language, s["adaptAccent"])
+            if own and "style" in params:
+                params["style"] = without_mood_layer(params["style"], mood)
             if engine == "omnivoice" and req["voice"].get("adapt_prompt") and self.models.path("asr"):
                 req["asr_path"] = self.models.path("asr")
+            # accent removal: with Seed-VC a native narrator reads (cns_accent)
+            if req["voice"].get("adapt_prompt") and s["adaptAccent"] and pro.state(self.engines_root(), "seedvc") == "ready":
+                req["native"] = {"dir": self.engines_root()}
             if not req["voice"]["ref_text"] and engine == "omnivoice":
                 raise ValueError("Clone a voice on the Voices page first")
+        if engine == "omnivoice" and not own:
+            add_emotion(req, mood, s["moodWords"])
+        if not voice_id and (engine == "voxcpm2" or (self.models.path("voxcpm2") and s["voxDesign"].strip())):
+            req["design"] = self.design()   # a designed voice speaks: the chosen card, else the engine makes one
+            if engine == "omnivoice":
+                req["vox_model"] = self.spec("voxcpm2")
         if engine == "voxcpm2":
             req["vox"] = {"mode": s["voxMode"], "instruction": s["voxInstruction"] if voice_id else s["voxDesign"], "cfg": s["voxCfg"],
                           "steps": s["voxSteps"], "retry": s["voxRetry"], "live": s["voxLive"]}
@@ -563,7 +768,61 @@ class Actions(Studio):
                 params["style"] = dict(params["style"], intonation=0.0, energy=0.0, pitch=0.0, tone=0.0, pauses=1.0)
                 if not own:
                     req["vox"]["mood"] = mood
+        if engine == "voxcpm2" and mood == "words" and s["moodWords"]:
+            req["vox"]["words"] = s["moodWords"]
+        self.emotion_native(req)
         return req
+
+    def more_request(self, text, voice_id, language, overrides=None):
+        """A model of the "more" family: the sample, the text, the pace and how strong the emotion is."""
+        path = self.need("more")
+        speed = (overrides or {}).get("speed", self.settings["speed"])
+        req = {"cmd": "synth", "engine": "more", "model": {"path": path, "id": self.models.chosen("more")["key"]},
+               "text": text, "language": language, "params": {"speed": speed},
+               "more": {"emotion": max(0.0, min(1.0, float(self.settings["moreEmotion"])))}}
+        if voice_id:
+            if not self.voices.view(voice_id)["reference"]:
+                raise ValueError("This recording’s voice was deleted or isn’t ready")
+            req["voice"] = self.voices.spec(voice_id, language, False)
+        return req
+
+    def emotion_native(self, req):
+        """Emotion samples are re-voiced by Seed-VC in the person's own language too (cns_emotion); without an
+        adapt_prompt the engine removes no accent from the text, so nothing else changes."""
+        if (req["engine"] == "omnivoice" and not (req.get("voice") or {}).get("adapt_prompt")
+                and (req.get("emotion") or cns_emotion.has(req["text"]))
+                and pro.state(self.engines_root(), "seedvc") == "ready"):
+            req["native"] = {"dir": self.engines_root()}
+
+    # ------------------------------------------------------------ designed voices
+    def designed_folder(self):
+        return os.path.join(support(), "designed")
+
+    def design(self, id=None):
+        """The "design" part of an engine request without a voice (cns_vox.card_for)."""
+        cards = self.op_design_list()
+        return {"dir": self.designed_folder(), "description": " ".join(self.settings["voxDesign"].split()),
+                "id": id or cards["chosen"] or ""}
+
+    def op_design_list(self):
+        import cns_vox
+        cards = cns_vox.cards(self.designed_folder())
+        now, chosen = " ".join(self.settings["voxDesign"].split()), self.settings["designedId"]
+        same = [c["id"] for c in cards if c.get("description") == now]
+        if chosen not in [c["id"] for c in cards]:
+            chosen = same[-1] if same else ""
+        return {"cards": cards, "chosen": chosen, "current": bool(same), "description": now}
+
+    def design_request(self, description, language, count=3):
+        s = self.settings
+        return {"cmd": "design", "model": self.spec("voxcpm2"), "count": count, "language": language,
+                "design": dict(self.design(), description=description), "vox": {"cfg": s["voxCfg"], "steps": s["voxSteps"]}}
+
+    def op_design_create(self, language):
+        if not self.settings["voxDesign"].strip():
+            raise ValueError("Describe the voice first: VoxCPM2 creates it from your words.")
+        req = self.design_request(self.settings["voxDesign"], language)
+        return self.jobs.submit("synth", "Creating voices", lambda job: self.ask(job, dict(req)), request={"design": True}).id
 
     def op_synth_speak(self, text, voice=None, language=None, improve=None, engine=None):
         text = (text or "").strip()
@@ -574,7 +833,7 @@ class Actions(Studio):
         if engine == "edge":
             return self._edge(text)
         req = self.synth_request(text, voice, language, engine)
-        if s["improve"] if improve is None else improve:
+        if engine != "more" and (s["improve"] if improve is None else improve):
             req["improve"] = {"attempts": s["improveAttempts"], "threshold": s["improveThreshold"], "asr_path": self.need("asr")}
         chain = self.chain()
         req["out"] = self.history.new_path(text)
@@ -585,6 +844,9 @@ class Actions(Studio):
 
         def run(job):
             res = self.ask(job, dict(req))
+            if res.get("designedId"):
+                self.settings.update({"designedId": res["designedId"]})
+                self.emit("design", {})
             return self.finish_take(job, req["out"], text, dict(res, language=language), voice, name, fmt, quality)
         return self.jobs.submit("synth", text, run, request={"text": text, "voice": voice, "engine": engine, "language": language}).id
 
@@ -594,7 +856,8 @@ class Actions(Studio):
             if res.get(k) not in (None, "", []):
                 meta[k] = res[k]
         out = {"path": path, "seconds": res.get("seconds"), "elapsed": res.get("elapsed"), "clarity": res.get("clarity"),
-               "likeness": res.get("likeness"), "problems": res.get("problems") or [], "adapted": res.get("adapted")}
+               "likeness": res.get("likeness"), "problems": res.get("problems") or [], "adapted": res.get("adapted"),
+               "emotionHint": res.get("emotionHint")}
         if fmt != "wav":
             try:
                 job.say("Saving as %s…" % fmt.upper())
@@ -602,11 +865,17 @@ class Actions(Studio):
                 meta["formatId"] = fmt
             except Exception as e:
                 out["exportError"] = str(e)
+        dry = os.path.splitext(path)[0] + ".dry.wav"
+        if os.path.isfile(dry):   # for Original | Result, here and on a Mac
+            meta["originalPath"] = out["dry"] = dry
         self.history.record(path, meta)
         if res.get("adapted"):
             self._voices_changed()
         self.emit("history", self.history.all())
         return out
+
+    def op_history_list(self, offset=0, limit=40):
+        return self.history.all(max(0, int(limit)), max(0, int(offset)))
 
     def op_history_remove(self, path):
         self.history.remove(path)
@@ -666,6 +935,8 @@ class Actions(Studio):
                 job.log(e.get("line"))
             elif job and k == "train":
                 job.note(train={a: b for a, b in e.items() if a != "event"})
+            elif job and k == "note":
+                job.note(resumed=e.get("step"))
         p.wait()
         t.join(2)
         if job:
@@ -694,35 +965,102 @@ class Actions(Studio):
         s = self.settings
         if not s["edgeVoice"]:
             raise ValueError("Pick an Edge voice first.")
-        speed, st = round((s["speed"] - 1) * 100), self.settings.style()
-        req = {"text": text, "voice": s["edgeVoice"], "rate": "%+d%%" % max(-50, min(100, speed)), "pitch": "%+dHz" % round(st["pitch"] * 8),
+        req = {"text": text, "voice": s["edgeVoice"], "rate": "%+d%%" % max(-50, min(100, s["edgeRate"])),
+               "pitch": "%+dHz" % max(-50, min(50, s["edgePitch"])), "volume": "%+d%%" % max(-50, min(50, s["edgeVolume"])),
                "outputs_dir": self.tmp, "work_dir": self.tmp, "out_name": uuid.uuid4().hex}
         out, chain, voice = self.history.new_path(text), self.chain(), s["edgeVoice"]
         fmt, quality = s["exportFormat"], s["exportQuality"]
+        then = self._edge_then()
+        loudness = s["fileLoudness"]
 
         def run(job):
             t0 = time.time()
             wav = self.script(job, [os.path.join(ENGINE, "edge.py"), "synth"], dict(req))["outputs"][0]
-            if chain:
-                cns_fx.fx_apply({"audio": wav, "out": out, "chain": chain})
-                os.remove(wav)
+            if chain or loudness:
+                cns_fx.fx_apply({"audio": wav, "out": out, "chain": chain, "loudness": loudness})
+                if chain:
+                    shutil.move(wav, os.path.splitext(out)[0] + ".dry.wav")
+                else:  # loudness alone is no effect: no A side
+                    os.remove(wav)
             else:
                 shutil.move(wav, out)
-            return self.finish_take(job, out, text, {"seconds": round(wav_seconds(out), 2), "elapsed": round(time.time() - t0, 1), "engine": "edge"},
-                                    None, voice, fmt, quality)
-        return self.jobs.submit("synth", text, run, lane="online").id
+
+            def finish(path, label):
+                return self.finish_take(job, path, text, {"seconds": round(wav_seconds(path), 2), "elapsed": round(time.time() - t0, 1), "engine": "edge"},
+                                        None, label, fmt, quality)
+            first = finish(out, voice)
+            if not then:
+                return first
+            made = self.work_dir("edge-then")
+            try:
+                job.say("Changing the voice…")
+                engine, name, model, target, params = then
+                done, failed = self.convert(job, engine, [out], model, target, params, made)
+                if not done:
+                    raise J.EngineError(failed[0]["error"])
+                final = self.history.new_path(text)
+                shutil.copyfile(out, os.path.splitext(final)[0] + ".dry.wav")
+                shutil.move(done[0]["path"], final)
+                if loudness:  # the last step: after the voice change
+                    cns_fx.fx_apply({"audio": final, "out": final + ".lufs.wav", "chain": [], "loudness": loudness})
+                    os.replace(final + ".lufs.wav", final)
+                return finish(final, "Edge → %s · %s" % ("Seed-VC" if engine == "seedvc" else "RVC", name))
+            except Exception as e:
+                job.check()   # Stop is Stop; anything else leaves the Edge take, which is done
+                job.log(str(e))
+                return dict(first, notice="The voice was not changed — the Edge take is in the history.")
+            finally:
+                shutil.rmtree(made, ignore_errors=True)
+        # the voice change needs the graphics card, so it waits in the engine's queue
+        return self.jobs.submit("synth", text, run, lane="engine" if then else "online").id
+
+    def _edge_then(self):
+        """“Then change the voice”: (engine, name, model folder, sample, params), or None when it is off."""
+        s = self.settings
+        if not s["edgeThen"]:
+            return None
+        seed = s["edgeThenKind"] == "seedvc"
+        items = [v for v in self.voices.all() if v["reference"]] if seed else self.op_rvc_list()
+        want = s["edgeThenVoice" if seed else "edgeThenRvc"]
+        item = next((x for x in items if x["id"] == want), items[0] if items else None)
+        if not item:
+            raise ValueError("Pick a voice to change to, or turn “Then change the voice” off.")
+        self.engine_ready("seedvc" if seed else "rvc")
+        if seed:
+            return "seedvc", item["name"], None, item["reference"], {}
+        c = s["convert"]   # the user's saved Convert settings, when there are any
+        params = {"pitch": c.get("pitch", 0), "f0_method": c.get("f0", "rmvpe"), "export_format": "WAV"}
+        if "index" in c:
+            params["index_rate"] = c["index"]
+        return "rvc", item["name"], self.rvc_path(item["id"]), None, params
 
     # batch
-    def op_batch_start(self, mode="lines", path=None, text=None, out_dir="", voice=None, language=None, fmt="wav", skip=True):
+    def op_batch_start(self, mode="lines", path=None, text=None, out_dir="", voice=None, language=None, fmt="wav", skip=True, preset=None):
+        """preset: its style, effects and file format replace the Speech settings for this batch."""
+        quality, chain, over = self.settings["exportQuality"], None, None
+        if preset:
+            data = read_json(self._find_preset(preset), None)
+            if not isinstance(data, dict):
+                raise ValueError("This is not a preset file.")
+            pr, _ = cns_presets.validate_preset(data)
+            style = self.settings.style()
+            style.update({k: v for k, v in pr["style"].items() if k in style and not isinstance(v, str)})
+            over, chain = {"style": style}, self.chain(pr["chain"])
+            ratio = pr.get("formant", 1.0)
+            if abs(ratio - 1) > 0.001 and not any(c["type"] == "formant" for c in chain):
+                chain.append({"type": "formant", "params": {"ratio": ratio}})
+            if pr.get("format"):
+                fmt, quality = pr["format"]["id"], pr["format"]["quality"]
+        out_dir = os.path.expanduser(out_dir or "")
         plan = cns_batch.cmd_batch_plan(dict({"mode": mode, "ext": media.FORMATS[fmt][0][1:]}, **({"path": path} if path else {"text": text or ""})))
         if not out_dir:   # a folder of its own for every batch
             out_dir = os.path.join(outputs(self.settings), "Batch", time.strftime("%Y-%m-%d %H.%M.%S"))
         os.makedirs(out_dir, exist_ok=True)
-        engine = "voxcpm2" if self.settings["engine"] == "voxcpm2" else "omnivoice"
-        base = self.synth_request("-", voice, language, engine)
+        engine = self.settings["engine"] if self.settings["engine"] in ("voxcpm2", "more") else "omnivoice"
+        base = self.synth_request("-", voice, language, engine, over)
         base.get("vox", {}).pop("live", None)
-        chain = self.chain()
-        quality = self.settings["exportQuality"]
+        if chain is None:
+            chain = self.chain()
 
         def run(job):
             done = failed = skipped = 0
@@ -737,6 +1075,7 @@ class Actions(Studio):
                 wav = os.path.join(self.tmp, "batch-%s.wav" % job.id)
                 try:
                     req = dict(base, text=item["text"], out=wav, low_memory=self.low_memory())
+                    self.emotion_native(req)   # tags are in the item's text
                     if chain:
                         req["chain"] = chain
                     job.on_stop(self.engine.kill)
@@ -769,13 +1108,34 @@ class Actions(Studio):
             raise ValueError("Give the preset a name.")
         return os.path.join(self.preset_dir(), base + ".json")
 
+    def _find_preset(self, name):
+        """A file copied from a Mac is named by its identifier, not by the preset."""
+        f = next((p["file"] for p in self.op_presets_list() if p.get("name") == name), None)
+        return os.path.join(self.preset_dir(), f) if f else self._preset_file(name)
+
+    def op_presets_rename(self, name, to):
+        old, to = self._find_preset(name), str(to or "").strip()
+        data = read_json(old, None)
+        if not isinstance(data, dict):
+            raise ValueError("This is not a preset file.")
+        clean, _ = cns_presets.validate_preset(dict(data, name=to))
+        new = self._preset_file(to)
+        taken = any(p.get("name") == to for p in self.op_presets_list()) or os.path.exists(new) and not os.path.samefile(new, old)
+        if to != name:
+            if taken:
+                raise ValueError("A preset with this name already exists.")
+            write_json(old, clean)
+            os.replace(old, new)   # also when only the letters' case changed
+        self.emit("presets", self.op_presets_list())
+        return {"name": to}
+
     def op_presets_save(self, name, preset):
         clean, _ = cns_presets.validate_preset(dict(preset, name=name, version=cns_presets.PRESET_VERSION))
         write_json(self._preset_file(name), clean)
         self.emit("presets", self.op_presets_list())
 
     def op_presets_delete(self, name):
-        trash(self._preset_file(name))
+        trash(self._find_preset(name))
         self.emit("presets", self.op_presets_list())
 
     def op_presets_import(self, path):
@@ -788,18 +1148,73 @@ class Actions(Studio):
         return {"name": name, "warnings": warnings}
 
     def op_presets_file(self, name):
-        return self._preset_file(name)
+        return self._find_preset(name)
 
     # ------------------------------------------------------------ models
     def op_models_list(self):
         out = self.models.all()
-        chosen = {k: (self.models.chosen(k) or {}).get("id") for k in ("omnivoice", "voxcpm2", "asr", "lora", "voxlora")}
-        return {"items": out, "chosen": chosen, "cache": M.hub_cache(self.settings)}
+        chosen = {k: (self.models.chosen(k) or {}).get("id") for k in ("omnivoice", "voxcpm2", "asr", "lora", "voxlora", "more")}
+        return {"items": out, "chosen": chosen, "cache": M.hub_cache(self.settings), "catalog": self.models.catalog(),
+                "catalogError": self.models.catalog_error}
+
+    def op_models_catalog(self):
+        """Adapters and fine-tunes of OmniVoice published on Hugging Face."""
+        if self.settings["offline"]:
+            raise ValueError("Offline mode is on.")
+        self.models.refresh_catalog()
+        self.emit("models", self.op_models_list())
+
+    def op_models_adopt(self, id, use=False):
+        """A catalog entry becomes one of the user's models; downloaded at once unless another program did it."""
+        m = next((c for c in self.models.catalog() if c["id"] == id), None)
+        if m is None:
+            raise ValueError("Unknown action: %s" % id)
+        if not m["path"]:
+            if self.settings["offline"]:
+                raise ValueError("Offline mode is on.")
+            if not self.runtime.ready():
+                raise ValueError("Install the engine on the Setup page first.")
+        self.models.remember(id, m["kind"])
+        if use:
+            self.op_models_use(m["kind"], id)
+        self.emit("models", self.op_models_list())
+        return None if m["path"] else self.op_models_download(id)
+
+    def op_models_rescan(self):
+        """Look at the cache and the model folders again: another program may have downloaded something."""
+        self.emit("models", self.op_models_list())
+        self.api.catalog_changed()
+
+    def op_runtime_use(self, path):
+        """The user's own Python environment instead of the app's, once torch and omnivoice import in it."""
+        self._runtime_idle()
+        py = runtime.check(path)
+        self.settings.update({"runtimePath": py})
+        self._runtime_changed(py)
+
+    def op_runtime_reset(self):
+        self._runtime_idle()
+        self.settings.update({"runtimePath": ""})
+        self._runtime_changed("")
+
+    def _runtime_idle(self):
+        if self.engine.busy or self.jobs.active() or self.realtime.state != "idle":
+            raise ValueError("A task is using the engines. Wait until it is finished.")
+
+    def _runtime_changed(self, py):
+        runtime.custom = py
+        self.engine.kill()
+        self.runtime._use_ffmpeg()
+        self.emit("settings", self.settings.data)
+        self.emit("runtime", self.runtime.view())
 
     def op_models_use(self, kind, id):
+        if kind == "more":   # the setting holds the shared id of voice-models.json, not the repository
+            id = next((c["key"] for c in M.CATALOG if c["kind"] == "more" and id in (c["id"], c["key"])), id)
+            return self.op_settings_set({"moreModel": id or ""})
         self.op_settings_set({{"omnivoice": "ttsModel", "voxcpm2": "voxModel", "asr": "asrModel", "lora": "lora", "voxlora": "voxLora"}[kind]: id or ""})
 
-    def op_models_download(self, id):
+    def op_models_download(self, id, folder=None):
         if self.settings["offline"]:
             raise ValueError("Offline mode is on.")
         if not self.runtime.ready():
@@ -807,8 +1222,10 @@ class Actions(Studio):
         if any(j.kind == "download" and j.request == id for j in self.jobs.active()):
             return None
 
+        where = self.models.target(id, folder) if folder else None   # a folder that is not there is said at once
+
         def run(job):
-            res = self.models.download(id, job)
+            res = self.models.download(id, job, where)
             self.emit("models", self.op_models_list())
             self.api.catalog_changed()
             return res
@@ -833,6 +1250,7 @@ class Actions(Studio):
             trash(id)
         else:
             trash(self.models.cache_folder(id))
+            self.models.place(id, None)
         self.emit("models", self.op_models_list())
 
     # ------------------------------------------------------------ audio tools and separation
@@ -912,21 +1330,15 @@ class Actions(Studio):
         for name in os.listdir(root):
             info = read_json(os.path.join(root, name, "info.json"), None)
             if info:
-                steps = sorted(int(d[5:]) for d in os.listdir(os.path.join(root, name)) if re.fullmatch(r"step-\d+", d))
-                out.append(dict(info, name=name, steps=steps, path=os.path.join(root, name), resumable=os.path.isfile(os.path.join(root, name, "optimizer.pt"))))
+                # read from disk each time: a step may have been deleted; the optimizer's state alone is nothing to go on with
+                steps = sorted(int(d[5:]) for d in os.listdir(os.path.join(root, name))
+                               if re.fullmatch(r"step-\d+", d) and os.path.isfile(os.path.join(root, name, d, "lora_weights.safetensors")))
+                out.append(dict(info, name=name, steps=steps, path=os.path.join(root, name), resumable=bool(steps) and os.path.isfile(os.path.join(root, name, "optimizer.pt"))))
         return sorted(out, key=lambda t: t.get("created", 0), reverse=True)
 
     def op_train_check(self, paths):
         """Loudness, noise, clipping and near-duplicates of the recordings, before an hour of training."""
-        files = self._recordings(paths)
-        out, total = [], 0.0
-        for p in files[:200]:
-            wav, _ = core.read_audio(p, sr=core.SR, max_seconds=5400)
-            r = core.quality_report(wav, core.SR)
-            total += r["seconds"] * r["voiced"]
-            out.append({"path": p, "name": os.path.basename(p), "seconds": r["seconds"], "snr_db": r["snr_db"],
-                        "issues": [i for i in r["issues"] if i in ("clipping", "noisy", "quiet")]})
-        return {"files": out, "speech": round(total, 1), "suggested": int(max(300, min(2000, round(total / 60 * 60 + 300, -2))))}
+        return cns_dataset.check(self._recordings(paths))
 
     @staticmethod
     def _recordings(paths):
@@ -941,13 +1353,20 @@ class Actions(Studio):
             raise ValueError("Add recordings first.")
         return files
 
+    def _no_vox_training(self):
+        """One VoxCPM2 training at a time (its task is titled by the voice alone): a second click would train the same voice twice."""
+        if any(j.kind == "train" and " · " not in j.title for j in self.jobs.active()):
+            raise ValueError("A voice is being trained. Wait until it is finished.")
+
     def op_train_start(self, name, paths=None, language=None, steps=600, rank=32, batch=1, lr=1e-4, resume=False):
+        self._no_vox_training()
         slug = re.sub(r"[^\w-]+", "_", name.strip()).strip("_")[:40]
         if not slug:
             raise ValueError("Use letters or numbers in the name.")
         root = os.path.join(folder("training"), slug)
         info_path = os.path.join(root, "info.json")
-        if os.path.exists(info_path) and not resume:
+        # a run that failed before its first save has nothing to continue: its name is free
+        if os.path.exists(info_path) and not resume and any(t["name"] == slug and t["resumable"] for t in self.op_train_list()):
             raise ValueError("%s already has training progress. Continue it from the list below, or pick another name." % slug)
         model, asr = self.need("voxcpm2"), None if resume else self.need("asr")
         files = [] if resume else self._recordings(paths or [])
@@ -961,6 +1380,8 @@ class Actions(Studio):
                 write_json(info_path, info)
                 job.note(dataset=res)
             self.engine.kill()  # the whole graphics card is for training
+            if os.path.exists(os.path.join(root, "stop")):   # left by an earlier run; the script must not remove it: Stop may come while it starts
+                os.remove(os.path.join(root, "stop"))
             job._hooks[:] = [lambda: open(os.path.join(root, "stop"), "w").close()]  # Stop saves the voice first
             job.note(phase="train")
             res = self.train_script(job, {"model": model, "manifest": os.path.join(root, "train.jsonl"), "out_dir": root, "steps": int(steps),
@@ -982,6 +1403,7 @@ class Actions(Studio):
         return self.script(Quiet, [os.path.join(ENGINE, "vox_train.py")], request)
 
     def op_train_delete(self, name):
+        self._no_vox_training()
         root = os.path.realpath(folder("training"))
         p = os.path.realpath(os.path.join(root, name))
         if os.path.dirname(p) != root:
@@ -1012,18 +1434,33 @@ class Actions(Studio):
                 ("training", "Training", os.path.join(s, "training")), ("presets", "Presets", os.path.join(s, "presets")),
                 ("rvc", "Voice models (RVC)", os.path.join(s, "rvc")), ("engines", "Pro engines", os.path.join(s, "engines")),
                 ("plugins", "Plugins", os.path.join(s, "plugins")), ("runtime", "Speech engine (Python + PyTorch)", os.path.join(s, "runtime")), ("jobs", "Jobs", os.path.join(s, "jobs")), ("models", "Tools", os.path.join(s, "models")),
+                ("logs", "Logs", os.path.join(s, "logs")), ("api", "API uploads and results", os.path.join(s, "api")),
+                ("bridge", "Bridge devices", os.path.join(s, "bridge")),
                 ("cache", "Models", M.hub_cache(self.settings))]
         return [{"id": i, "title": t, "path": p, "size": size_of(p) if i != "cache" else None} for i, t, p in rows if os.path.isdir(p)]
 
     def op_privacy_delete(self, id):
         row = next((r for r in self.op_privacy_folders() if r["id"] == id), None)
-        if row is None or id in ("cache", "outputs", "runtime", "engines"):  # engines are removed on the Models page: some of their folders are links
+        if row is None or id in ("cache", "runtime", "engines"):  # engines are removed on the Models page: some of their folders are links
             raise ValueError("Unknown folder")
-        if self.jobs.active():
-            raise ValueError("A task or the engine may be using this folder. Wait until it is finished.")
+        self._idle_or_refuse()
         self.engine.kill()
+        if id == "outputs":
+            return self._delete_audio()
+        if pro.is_link(row["path"]):
+            raise ValueError("This folder is a link to another place, so it is left alone.")
+        if id == "bridge":
+            self.bridge.stop()
+        _unlink_junctions(row["path"])
         trash(row["path"])
         os.makedirs(row["path"], exist_ok=True)
+        if id == "api":
+            folder("api", "uploads"), folder("api", "outputs")
+        if id == "bridge":
+            self.bridge.devices = []
+            if self.api.proc is not None:
+                self.api.apply()   # it holds the keys of the devices
+            self.bridge.changed()
         if id == "jobs":
             self.jobs.items.clear()
             self.emit("jobs", None)
@@ -1032,6 +1469,92 @@ class Actions(Studio):
         self.emit("models", self.op_models_list())
         self.emit("plugins", self.plugins.view())
         self._rvc_changed()
+
+    def _idle_or_refuse(self):
+        if self.jobs.active() or self.realtime.view()["state"] != "idle" or self.recorder:
+            raise ValueError("A task or the engine may be using this folder. Wait until it is finished.")
+
+    def _delete_audio(self):
+        """Only what the app made in the recordings folder: the user may have chosen a folder with files of their own."""
+        root = os.path.realpath(outputs(self.settings))
+
+        def ours(p):
+            return os.path.isfile(p) and not pro.is_link(p)
+        for f in os.listdir(root):
+            if not re.match(STAMP + r" .*\.plist$", f) or not ours(os.path.join(root, f)):
+                continue
+            base = os.path.join(root, f[:-6])
+            meta = self.history.meta(base + ".wav")
+            if not isinstance(meta, dict) or "date" not in meta or "text" not in meta:
+                continue
+            files = [base + e for e in (".wav", ".dry.wav", ".srt", ".vtt", ".words.json", ".plist")]
+            copy = str(meta.get("exportedPath") or "")
+            if copy and os.path.splitext(os.path.realpath(copy))[0] == base:
+                files.append(copy)
+            for p in dict.fromkeys(files):
+                if ours(p):
+                    trash(p)
+        for name in ("Batch", "Converted", "Separated"):
+            d = os.path.join(root, name)
+            if pro.is_link(d) or not os.path.isdir(d):
+                continue
+            for f in os.listdir(d):
+                p = os.path.join(d, f)
+                if name == "Batch" and re.fullmatch(STAMP, f) and os.path.isdir(p) and not pro.is_link(p):
+                    _unlink_junctions(p)
+                    trash(p)
+                elif name != "Batch" and f.lower().endswith(AUDIO) and ours(p):
+                    trash(p)
+            if not os.listdir(d):
+                os.rmdir(d)
+        self.emit("history", self.history.all())
+
+    def op_privacy_reset(self):
+        """Every consent the app keeps: each network feature asks again."""
+        self.bridge.stop()
+        values = {"edgeConsent": False, "bridgeConsent": False}
+        if self.settings["engine"] == "edge":
+            values["engine"] = "omnivoice"
+        self.op_settings_set(values)
+        trusted = read_json(self.plugins.trust_path, {})
+        if trusted:
+            write_json(self.plugins.trust_path, {k: dict(v, network=False) for k, v in trusted.items()})
+        self.emit("plugins", self.plugins.view())
+        self.emit("bridge", self.bridge.view())
+
+    def op_privacy_wipe(self):
+        """Delete all app data: the app's folder goes to the Trash and the app quits. Recordings and the shared model folder stay."""
+        self._idle_or_refuse()
+        self.bridge.stop()
+        self.api.stop()
+        self.engine.kill()
+        self.wiped = True
+        left = self.sweep(APP_DATA)
+        if left:
+            self.wiped = False
+            raise ValueError(self._left(left))
+        self.jobs.items.clear()
+        threading.Timer(0.7, self.quit).start()
+
+    def _left(self, names):
+        self.log("Not moved to the Trash: " + ", ".join(names))
+        return "Some files could not be moved to the Trash. Close other programs that use them and try again."
+
+    def sweep(self, names):
+        """Moves these entries of the app's folder to the Trash; returns the ones that would not go."""
+        keep = [os.path.realpath(p) for p in (M.hub_cache(self.settings), outputs(self.settings))]
+        left = []
+        for name in names:
+            p = os.path.join(support(), name)
+            real = os.path.realpath(p)
+            if not os.path.lexists(p) or pro.is_link(p) or any(k == real or k.startswith(real + os.sep) for k in keep):
+                continue
+            try:
+                _unlink_junctions(p)
+                trash(p)
+            except OSError:
+                left.append(name)
+        return left
 
     # ------------------------------------------------------------ local API
     def op_api_view(self):

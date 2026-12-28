@@ -19,6 +19,10 @@ BOOL OVAPIPathIsInsideOut(NSString *_Nullable path);
 /// The audio type the server announces for an extension.
 NSString *OVAPIMimeTypeForExtension(NSString *ext);
 
+/// {"appEngine": true} (an OpenAI model name that is not an engine) becomes the engine chosen in the app. Only the
+/// server can set it: /v1/synthesize refuses unknown fields.
+NSDictionary *OVAPIResolveEngine(NSDictionary *params, BOOL voxSelected);
+
 /// Each returns the cleaned request, or nil with `*error` = "rejected: <why>". Keys the client was not offered are
 /// dropped; numbers are clamped into their range; ids must exist in the catalog the app itself published.
 /// synthesize → {text, [voiceId], [language], [mood], speed (0.5…2, only if sent), format (wav|m4a|flac, default wav)}.

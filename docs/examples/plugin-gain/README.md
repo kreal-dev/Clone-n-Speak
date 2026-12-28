@@ -3,6 +3,11 @@
 A plugin is a folder with `plugin.json` and an entry file (`main.py`) that defines `run(action, inputs, ctx)`.
 Return `{"outputs": ["name.wav"], "text": "..."}`; output names are relative to `ctx.work_dir`.
 
+Input types: `audio` (one file), `files` (1 to 200 files), `text`, `number`, `choice`. A `files` value reaches `run()`
+as a list of `{"path", "text", "voice", "date"}`: for a take picked from the history the app fills the last three, for a
+file from the disk they are empty strings. Output names may hold a subfolder (`"Anna/hello.wav"`). A `text` result gets
+an "Open in Speech" button. The plugins that come with the app are in `../included/`.
+
 What the sandbox allows (each run is a new process under `sandbox-exec`):
 
 - Writes only to `ctx.work_dir` and `ctx.data_dir` (also `HOME`). Everything else is read-only.

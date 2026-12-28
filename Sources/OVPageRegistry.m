@@ -14,21 +14,21 @@ static NSDictionary *P(NSString *pid, NSString *title, NSString *symbol, Class c
         @{@"title": L(@"VOICE"), @"pages": @[
             P(@"synth", L(@"Speech"), @"waveform", OVSynthPage.class, NO),
             P(@"voices", L(@"Voices"), @"person.wave.2", OVVoicesPage.class, NO),
-            P(@"convert", L(@"Convert"), @"arrow.triangle.2.circlepath", OVConvertPage.class, YES),
             P(@"realtime", L(@"Realtime"), @"dot.radiowaves.left.and.right", OVRealtimePage.class, YES)]},
+        @{@"title": L(@"RECORDINGS"), @"pages": @[
+            P(@"convert", L(@"Convert"), @"arrow.triangle.2.circlepath", OVConvertPage.class, YES),
+            P(@"separator", L(@"Separation"), @"waveform.path.ecg", OVSeparatorPage.class, NO),
+            P(@"tools", L(@"Audio Tools"), @"slider.horizontal.3", OVToolsPage.class, NO)]},
         @{@"title": L(@"MODELS & TRAINING"), @"pages": @[
             P(@"models", L(@"Models"), @"shippingbox", OVModelsPage.class, NO),
             P(@"training", L(@"Training"), @"graduationcap", OVTrainingPage.class, YES),
             P(@"blender", L(@"Voice Blender"), @"square.stack.3d.up", OVBlenderPage.class, YES)]},
-        @{@"title": L(@"TOOLS"), @"pages": @[
-            P(@"tools", L(@"Audio Tools"), @"slider.horizontal.3", OVToolsPage.class, NO),
-            P(@"separator", L(@"Separation"), @"waveform.path.ecg", OVSeparatorPage.class, NO)]},
         @{@"title": L(@"SYSTEM"), @"pages": @[
             P(@"jobs", L(@"Jobs"), @"clock.arrow.circlepath", OVJobsPage.class, NO),
+            P(@"settings", L(@"Settings"), @"gearshape", OVSettingsPage.class, NO),
+            P(@"privacy", L(@"Data & Privacy"), @"hand.raised", OVPrivacyPage.class, NO),
             P(@"api", L(@"API & Bridge"), @"chevron.left.forwardslash.chevron.right", OVAPIPage.class, NO),
             P(@"plugins", L(@"Plugins"), @"puzzlepiece.extension", OVPluginsPage.class, YES),
-            P(@"privacy", L(@"Data & Privacy"), @"hand.raised", OVPrivacyPage.class, NO),
-            P(@"settings", L(@"Settings"), @"gearshape", OVSettingsPage.class, NO),
             P(@"setup", L(@"Setup"), @"checklist", OVSetupPage.class, NO)]},
     ];
 }

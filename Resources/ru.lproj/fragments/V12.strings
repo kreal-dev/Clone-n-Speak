@@ -1,0 +1,4 @@
+"Remove accent" = "Убрать акцент";
+"On: a native speaker reads the text and your voice is put on the reading. Off: your voice speaks the text itself, closer to you, with your accent." = "Включено: текст читает носитель языка, и на чтение накладывается ваш голос. Выключено: ваш голос говорит сам, он больше похож на вас, но с вашим акцентом.";
+"%@ This text will be spoken in %@ in your voice, with your accent." = "%@ Этот текст прозвучит %@ вашим голосом, с вашим акцентом.";
+"Studio sound: clean samples, clear and bright speech" = "Студийный звук: чистые образцы, ясная и звонкая речь";

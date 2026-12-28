@@ -14,6 +14,7 @@ import runtime
 from store import ENGINE, SOURCES, folder, outputs, read_json, support, trash, wav_seconds, write_json
 
 import pro
+import cns_core as core
 import cns_net
 
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -81,7 +82,15 @@ class Studio:
     def op_runtime_install(self, cpu=False):
         if any(j.kind == "install" and j.request == "runtime" for j in self.jobs.active()):
             return None
-        return self.jobs.submit("install", "Speech engine (Python + PyTorch)", lambda job: self.runtime.install(job, bool(cpu)), lane="install", request="runtime").id
+        # a new user's setup brings Seed-VC too, unless it was unticked; someone with a voice or a recording is left alone
+        new = not self.voices.all() and not self.history.all()
+
+        def run(job):
+            done = self.runtime.install(job, bool(cpu))
+            if new and self.settings["setupAccent"] and not self.settings["offline"] and pro.state(self.engines_root(), "seedvc") != "ready":
+                self.op_engines_install("seedvc")
+            return done
+        return self.jobs.submit("install", "Speech engine (Python + PyTorch)", run, lane="install", request="runtime").id
 
     def op_runtime_view(self):
         return self.runtime.view()
@@ -230,6 +239,24 @@ class Studio:
             return {"id": res["id"], "name": str(name).strip()}
         return self.jobs.submit("convert", str(name), run, lane="models").id
 
+    def op_rvc_preview(self, id, path):
+        """A new blend heard before it is kept: the first 5 seconds of a test recording through it."""
+        self.engine_ready("rvc")
+        src = self.rvc_path(id)
+        try:
+            wav, sr = core.read_audio(path, max_seconds=5400)
+        except Exception:
+            raise ValueError("This recording can’t be read. Choose another file.")
+        d = os.path.join(self.tmp, "blend-" + uuid.uuid4().hex[:8])
+        os.makedirs(d)
+        cut = os.path.join(d, "test.wav")
+        core.write_audio(cut, wav[: int(sr * 5)], sr)
+
+        def run(job):
+            done, _ = self.convert(job, "rvc", [cut], src, None, {"index_rate": 0}, d)
+            return {"path": done[0]["path"], "source": cut}
+        return self.jobs.submit("convert", "Hear the blend", run, request={"engine": "rvc", "model": id}).id
+
     # ------------------------------------------------------------ Convert
     def _room(self, job, need_gb):
         """The speech model leaves the graphics card when a conversion would not fit next to it."""
@@ -360,8 +387,11 @@ class Studio:
         def run(job):
             d = self.work_dir("dataset")
             try:
-                self._dataset(job, files, d)
-                return self.pro(job, "train", "review", {"folder": d})
+                sources = self._dataset(job, files, d)
+                res = self.pro(job, "train", "review", {"folder": d})
+                for f in (res.get("report") or {}).get("files") or []:   # the page removes flagged recordings by their own path
+                    f["path"] = sources.get(f.get("file"))
+                return res
             finally:
                 shutil.rmtree(d, ignore_errors=True)
         return self.jobs.submit("tools", "Dataset check", run, lane="tools").id
@@ -369,14 +399,21 @@ class Studio:
     def _dataset(self, job, files, out):
         """The recordings as WAV files in one folder: that is what Applio reads. Names stay readable for the report."""
         import cns_core as core
+        sources = {}
         for i, p in enumerate(files):
             job.check()
             wav, sr = core.read_audio(p, max_seconds=5400)
             stem = re.sub(r"[^\w.-]+", "_", os.path.splitext(os.path.basename(p))[0])[:60] or "take"
             dst = os.path.join(out, stem + ".wav")
-            core.write_audio(dst if not os.path.exists(dst) else os.path.join(out, "%s-%d.wav" % (stem, i)), wav, sr)
+            if os.path.exists(dst):
+                dst = os.path.join(out, "%s-%d.wav" % (stem, i))
+            core.write_audio(dst, wav, sr)
+            sources[os.path.basename(dst)] = p
+        return sources
 
-    def op_rvctrain_start(self, name, paths=None, sample_rate=40000, epochs=200, save_every=10, f0_method="rmvpe", batch=None, resume=False, use_epoch=None):
+    def op_rvctrain_start(self, name, paths=None, sample_rate=40000, epochs=200, save_every=10, f0_method="rmvpe", batch=None, resume=False, use_epoch=None, index_algorithm="Auto", keep=True):
+        if index_algorithm not in ("Auto", "Faiss", "KMeans"):
+            raise ValueError("Bad value for %s" % "index_algorithm")
         exp = self.training_dir(name)
         info_path = os.path.join(exp, "clonenspeak.json")
         info = read_json(info_path, {})
@@ -413,7 +450,8 @@ class Studio:
                     if m or e.get("overtraining"):
                         job.note(train=dict({"state": "improving", "best_epoch": None}, **seen, total=int(epochs)))
                 req = {"root": self.engines_root(), "name": name, "dataset": data, "sample_rate": int(sample_rate), "total_epoch": int(epochs), "save_every_epoch": int(save_every),
-                       "f0_method": f0_method, "batch_size": batch, "resume": bool(resume), "use_epoch": use_epoch, "work_dir": work, "models_dir": export}
+                       "f0_method": f0_method, "batch_size": batch, "resume": bool(resume), "use_epoch": use_epoch, "work_dir": work, "models_dir": export,
+                       "index_algorithm": index_algorithm}
                 stopped = False
                 try:
                     res = self.pro_soft(job, "train", "run", req, stop, on)
@@ -421,23 +459,35 @@ class Studio:
                     if not job._stop.is_set():
                         raise
                     stopped, res = True, None
-                if res is None:   # stopped: what was learned so far becomes a voice too, when a whole save exists
-                    stopped = True
+                # "Stop and use best epoch": the epoch the user asked for, even if the trainer finished meanwhile
+                best = (job.request or {}).pop("use_epoch", None)
+                if res is None or best:   # stopped: what was learned so far becomes a voice too, when a whole save exists
+                    stopped = res is None
                     if not any(re.match(r".+_\d+e_\d+s\.pth$", f) for f in os.listdir(exp)):
                         raise J.Stopped()
                     job.say("Saving the voice")
-                    res = self.pro_soft(job, "train", "run", dict(req, resume=False, steps=["index", "export"]), stop, on)
+                    res = self.pro_soft(job, "train", "run", dict(req, resume=False, steps=["index", "export"], use_epoch=best or use_epoch, overwrite=True), stop, on)
                 pth = os.path.join(export, name, name + ".pth")
                 idx = pth[:-4] + ".index"
                 epoch = (res.get("meta") or {}).get("epoch")
                 job._stop.clear()
                 got = self._rvc_import(None, name, pth, idx if os.path.isfile(idx) else None, trained=True, epoch=epoch)
                 write_json(info_path, dict(read_json(info_path, {}), model=got["id"], epoch=epoch))
+                if not keep and (best or not stopped):
+                    import cns_train
+                    cns_train.clean_checkpoints(exp)
                 return {"id": got["id"], "name": name, "epoch": epoch, "stopped": stopped}
             finally:
                 for d in (work, export, data):
                     shutil.rmtree(d, ignore_errors=True)
         return self.jobs.submit("train", name + " · RVC", run, request={"rvc": name}).id
+
+    def op_rvctrain_best(self, id, epoch):
+        """Stop the running training and make the voice from its best epoch."""
+        j = next((j for j in self.jobs.active() if j.id == id and j.kind == "train" and isinstance(j.request, dict) and "rvc" in j.request), None)
+        if j:
+            j.request["use_epoch"] = int(epoch)
+            self.jobs.stop(id)
 
     def pro_soft(self, job, what, command, request, stop, on_event):
         """pro(), but Stop asks the script to finish instead of killing it. None when it stopped without a result."""
@@ -503,10 +553,40 @@ class Studio:
         trash(self.plugins.path(id))
         trash(os.path.join(support(), "plugins-data", str(id)))
         self.plugins.trust(id, False, False)
+        self.plugins.forget(str(id))
         self._plugins_changed()
 
     def op_plugins_example(self):
         return os.path.join(os.path.dirname(SOURCES), "docs", "examples", "plugin-gain")
+
+    def op_plugins_included(self):
+        return self.plugins.shelf()
+
+    def op_plugins_add(self, id, network=False):
+        self.plugins.add(id, bool(network))
+        self.emit("settings", self.settings.data)
+        self._plugins_changed()
+
+    def op_plugins_save_all(self, files, folder):
+        """Copies results into a folder of the user's, keeping the subfolders a plugin made; nothing is written over."""
+        folder = os.path.realpath(str(folder))
+        if not os.path.isdir(folder):
+            raise ValueError("The files are not there any more.")
+        for path, name in files:
+            parts = str(name).split("/")
+            if any(x in ("", ".", "..") or "\\" in x or ":" in x for x in parts):
+                raise ValueError("This file could not be read.")
+            src, dst = self.own_file(path), os.path.join(folder, *parts)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if not os.path.realpath(os.path.dirname(dst)).startswith(os.path.join(folder, "")[:-1]):
+                raise ValueError("This file could not be read.")
+            stem, ext = os.path.splitext(dst)
+            n = 1
+            while os.path.lexists(dst):
+                n += 1
+                dst = "%s %d%s" % (stem, n, ext)
+            shutil.copyfile(src, dst)
+        return folder
 
     def op_plugins_run(self, id, action, inputs):
         if not self.runtime.ready():

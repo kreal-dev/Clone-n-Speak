@@ -18,6 +18,7 @@ NSString *OVPluginPython(void);
 @property (readonly) NSInteger timeoutSeconds;
 @property (readonly, copy, nullable) NSString *error;          // set when plugin.json is invalid (the plugin cannot run)
 @property (readonly) BOOL wantsNetwork;
+@property (readonly) BOOL included;                            // the app's own copy, unchanged
 @end
 
 /// Installed plugins, the global and per-plugin switches, trust, and the `plugin` job kind.
@@ -28,6 +29,10 @@ NSString *OVPluginPython(void);
 /// Registers the `plugin` kind on the shared OVJobs (also done by +shared and by the page).
 + (void)registerKind;
 @property (readonly, copy) NSArray<OVPlugin *> *plugins;
+/// The plugins that come with the app: {id, state (absent|added|changed|other), digest, source, manifest}. Read by -reload:.
+@property (readonly, copy) NSArray<NSDictionary *> *shelf;
+/// One step: installs the included plugin, trusts it and turns plugins on.
+- (void)addIncluded:(NSString *)identifier allowNetwork:(BOOL)allowNetwork completion:(void (^)(NSString *_Nullable error))done;
 @property (nonatomic) BOOL enabled;                            // "Enable plugins", off by default
 /// Re-reads plugins/ off the main thread, switches off plugins whose files changed, then calls `done` on main.
 - (void)reload:(nullable void (^)(void))done;

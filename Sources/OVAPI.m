@@ -2,6 +2,8 @@
 #import "OVAPICore.h"
 #import "OVKeychain.h"
 #import "OVJobs.h"
+#import "OVVox.h"
+#import "OVNativeAccent.h"
 #import "OVStore.h"
 #import "OVModels.h"
 #import "OVRuntime.h"
@@ -379,9 +381,12 @@ static const NSTimeInterval kUploadTTL = 3600;
 
 #pragma mark - Catalog
 
-- (NSSet<NSString *> *)voiceIds {
+- (NSSet<NSString *> *)voiceIds { return [self voiceIdsFor:nil]; }
+
+- (NSSet<NSString *> *)voiceIdsFor:(id)engine {
+    BOOL vox = [engine isEqual:@"voxcpm2"] || [engine isEqual:@"more"];   // it reads the sample itself, a voice profile is not needed
     NSMutableSet *s = [NSMutableSet set];
-    for (OVVoice *v in OVVoices.shared.all) if (v.ready) [s addObject:v.identifier];
+    for (OVVoice *v in OVVoices.shared.all) if (v.ready || (vox && [OVVox canUse:v])) [s addObject:v.identifier];
     return s;
 }
 
@@ -399,11 +404,11 @@ static const NSTimeInterval kUploadTTL = 3600;
 - (NSDictionary *)catalogPayload {
     NSMutableArray *voices = [NSMutableArray array];
     for (OVVoice *v in OVVoices.shared.all) {
-        if (!v.ready) continue;
+        if (!v.ready && !(OVModels.shared.voxModel.installed && [OVVox canUse:v])) continue;
         [voices addObject:@{@"id": v.identifier, @"name": v.name ?: @"", @"language": v.language ?: NSNull.null, @"seconds": @(v.seconds)}];
     }
     NSMutableArray *tts = [NSMutableArray array];
-    for (OVModel *m in [OVModels.shared modelsOfKind:OVModelTTS])
+    for (OVModel *m in [[OVModels.shared modelsOfKind:OVModelTTS] arrayByAddingObjectsFromArray:[OVModels.shared modelsOfKind:OVModelVox]])
         if (m.installed) [tts addObject:@{@"id": m.repo, @"name": m.title ?: m.repo}];
     return @{@"voices": voices, @"models": @{@"tts": tts, @"rvc": [self rvcModels]}};
 }
@@ -435,6 +440,20 @@ static const NSTimeInterval kUploadTTL = 3600;
         NSString *err = nil;
         NSDictionary *req = [self synthRequest:params err:&err];
         [self finishSubmit:reqId kind:OVJobKindSynth request:req origin:origin error:err cleanup:nil];
+    } else if ([kind isEqualToString:@"design"]) {
+        NSString *err = nil, *description = [params[@"description"] isKindOfClass:NSString.class] ? params[@"description"] : @"";
+        NSDictionary *spec = [OVVox modelSpec];
+        NSMutableDictionary *req = nil;
+        if (!spec) err = @"rejected: engine_not_ready: download VoxCPM2 on the Models page";
+        else if (![description stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) err = @"rejected: description is empty";
+        else {
+            NSInteger count = [params[@"count"] isKindOfClass:NSNumber.class] ? [params[@"count"] integerValue] : 3;
+            req = [@{@"cmd": @"design", @"model": spec, @"count": @(count), @"_apiFormat": @"json",
+                     @"language": [params[@"language"] isKindOfClass:NSString.class] ? params[@"language"] : @"en",
+                     @"design": @{@"dir": [OVVox designedFolder], @"description": description, @"id": [OVVox chosenCard][@"id"] ?: @""},
+                     @"out": OVAPIOutputPath(NSUUID.UUID.UUIDString.lowercaseString, @"json")} mutableCopy];
+        }
+        [self finishSubmit:reqId kind:@"design" request:req origin:origin error:err cleanup:nil];
     } else if ([kind isEqualToString:@"clone"]) {
         [self submitClone:params reqId:reqId origin:origin];
     } else if ([kind isEqualToString:@"convert"]) {
@@ -481,10 +500,25 @@ static const NSTimeInterval kUploadTTL = 3600;
 
 - (NSDictionary *)synthRequest:(NSDictionary *)params err:(NSString **)err {
     NSArray *moodIds = [[OVSettings moods] valueForKey:@"id"];
-    NSDictionary *n = OVAPINormalizeSynth(params, [self voiceIds], moodIds, err);
+    // "the engine chosen in the app" may be a model of the catalog
+    if ([params[@"appEngine"] isEqual:@YES] && !params[@"engine"] &&
+        [[NSUserDefaults.standardUserDefaults stringForKey:@"speechEngine"] isEqualToString:@"more"]) {
+        NSMutableDictionary *chosen = [params mutableCopy];
+        chosen[@"engine"] = @"more";
+        params = chosen;
+    }
+    params = OVAPIResolveEngine(params, OVVox.selected);
+    NSDictionary *n = OVAPINormalizeSynth(params, [self voiceIdsFor:params[@"engine"]], moodIds, err);
     if (!n) return nil;
-    NSDictionary *spec = [OVSettings modelSpec];
-    if (!spec) { *err = @"rejected: engine_not_ready: finish Setup in Clone'n'Speak first"; return nil; }
+    BOOL vox = [n[@"engine"] isEqual:@"voxcpm2"];
+    BOOL more = [n[@"engine"] isEqual:@"more"];
+    NSDictionary *spec = more ? [OVModels.shared moreSpec] : vox ? [OVVox modelSpec] : [OVSettings modelSpec];
+    if (more && !spec) { *err = @"rejected: engine_not_ready: download a model on the Models page"; return nil; }
+    if (more && !n[@"voiceId"]) { *err = @"rejected: this engine needs a voice"; return nil; }
+    if (!spec) {
+        *err = vox ? @"rejected: engine_not_ready: download VoxCPM2 on the Models page" : @"rejected: engine_not_ready: finish Setup in Clone'n'Speak first";
+        return nil;
+    }
     NSString *text = n[@"text"];
     NSString *language = n[@"language"] ?: [OVLocale speechLanguageForText:text];
     NSMutableDictionary *p = [[OVSettings generationParams] mutableCopy];
@@ -497,13 +531,39 @@ static const NSTimeInterval kUploadTTL = 3600;
     NSString *out = OVAPIOutputPath(NSUUID.UUID.UUIDString.lowercaseString, @"wav");
     NSMutableDictionary *req = [@{@"cmd": @"synth", @"model": spec, @"text": text, @"out": out, @"language": language, @"params": p,
                                   @"_apiFormat": n[@"format"]} mutableCopy];
+    if (more) {
+        OVVoice *v = [OVVoices.shared voiceWithId:n[@"voiceId"]];
+        if (!v || !(v.ready || [OVVox canUse:v])) { *err = @"rejected: unknown voice"; return nil; }
+        req[@"voice"] = [v workerSpecForMood:n[@"mood"] language:language] ?: v.workerSpec;
+        req[@"_voiceId"] = v.identifier;
+        [OVModels.shared fillMoreRequest:req];
+        return req;
+    }
     if (n[@"voiceId"]) {
         OVVoice *v = [OVVoices.shared voiceWithId:n[@"voiceId"]];
-        if (!v || !v.ready) { *err = @"rejected: unknown voice"; return nil; }
-        req[@"voice"] = [v workerSpecForLanguage:language];
+        if (!v || !(v.ready || (vox && [OVVox canUse:v]))) { *err = @"rejected: unknown voice"; return nil; }
+        NSDictionary *own = [v workerSpecForMood:n[@"mood"] language:language];   // nil without a mood or without its recording
+        req[@"voice"] = own ?: [v workerSpecForLanguage:language];
+        if (!vox && !own) [OVSettings addEmotion:req mood:n[@"mood"]];
+        if (own) req[@"params"] = [OVSettings params:p overRecordingOfMood:n[@"mood"]];   // the recording carries the mood
         req[@"_voiceId"] = v.identifier;
-        if ([v adaptsToLanguage:language] && OVModels.shared.asrModel.localPath) req[@"asr_path"] = OVModels.shared.asrModel.localPath;
+        if (!vox && !own && [v adaptsToLanguage:language] && OVModels.shared.asrModel.localPath) req[@"asr_path"] = OVModels.shared.asrModel.localPath;
     }
+    if (vox) {   // what the request says, whatever the Speech page shows
+        [OVVox fillRequest:req voice:n[@"voiceId"] ? [OVVoices.shared voiceWithId:n[@"voiceId"]] : nil mood:n[@"mood"] live:NO];
+        NSMutableDictionary *how = [req[@"vox"] mutableCopy];
+        how[@"mode"] = n[@"mode"] ?: @"clone";
+        how[@"instruction"] = n[@"instruction"] ?: @"";
+        req[@"vox"] = how;
+    }
+    // the page's chosen card belongs to the page: the API speaks a designed voice only when the request names one
+    [req removeObjectForKey:@"design"];
+    if (n[@"designedId"] && !n[@"voiceId"]) {
+        if (![OVVox modelSpec]) { *err = @"rejected: engine_not_ready: download VoxCPM2 on the Models page"; return nil; }
+        req[@"design"] = @{@"dir": [OVVox designedFolder], @"description": @"", @"id": n[@"designedId"], @"strict": @YES};
+        if (!vox) req[@"vox_model"] = [OVVox modelSpec];
+    }
+    [OVNativeAccent attach:req];
     return req;
 }
 
@@ -614,7 +674,7 @@ static const NSTimeInterval kUploadTTL = 3600;
     if (!wav) return nil;
     NSString *stem = wav.lastPathComponent.stringByDeletingPathExtension;
     NSString *want = [j.request[@"_apiFormat"] isKindOfClass:NSString.class] ? j.request[@"_apiFormat"] : @"wav";
-    for (NSString *ext in @[want, @"wav"]) {
+    for (NSString *ext in [want isEqualToString:@"json"] ? @[want] : @[want, @"wav"]) {
         NSString *p = OVAPIOutputPath(stem, ext);
         if (!p || !OVAPIPathIsInsideOut(p) || ![NSFileManager.defaultManager fileExistsAtPath:p]) continue;
         NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:p error:nil];
@@ -640,7 +700,7 @@ static const NSTimeInterval kUploadTTL = 3600;
                                 @"progress": j.progress >= 0 ? @(MIN(1.0, j.progress)) : NSNull.null,
                                 @"status": j.status ?: @""} mutableCopy];
     if (j.error.length) s[@"error"] = j.error;
-    if (done && [j.kind isEqualToString:OVJobKindSynth]) { NSDictionary *o = [self outputOfJob:j]; if (o) s[@"output"] = o; }
+    if (done && ([j.kind isEqualToString:OVJobKindSynth] || [j.kind isEqualToString:@"design"])) { NSDictionary *o = [self outputOfJob:j]; if (o) s[@"output"] = o; }
     return s;
 }
 

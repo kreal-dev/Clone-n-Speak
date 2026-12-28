@@ -3,12 +3,14 @@
 #import "OVLocale.h"
 #import "OVNetwork.h"
 #import "OVWorker.h"
+#import "OVStore.h"
 
 NSNotificationName const OVPluginsDidChangeNotification = @"OVPluginsDidChange";
 
 NSString *OVPluginPython(void) { return [OVPaths ownPython]; }   // TODO: [OVEngines pythonForEngine:] when the pro engines land
 
 static NSString *const kEnabledKey = @"pluginsEnabled";
+static NSString *const kMarksKey = @"pluginIncluded";   // id -> checksum of the copy the app itself added
 static NSString *EnabledKey(NSString *pid) { return [@"pluginEnabled." stringByAppendingString:pid]; }
 static NSString *TrustKey(NSString *pid)   { return [@"pluginTrust." stringByAppendingString:pid]; }
 static NSString *NetKey(NSString *pid)     { return [@"pluginNetwork." stringByAppendingString:pid]; }
@@ -53,6 +55,7 @@ static id RunCLI(NSArray<NSString *> *args, NSString **error) {
 @property (copy) NSArray<NSDictionary *> *actions;
 @property (copy) NSArray<NSString *> *permissions;
 @property NSInteger timeoutSeconds;
+@property BOOL included;
 @end
 
 @implementation OVPlugin
@@ -67,6 +70,7 @@ static id RunCLI(NSArray<NSString *> *args, NSString **error) {
 
 @implementation OVPlugins {
     NSArray<OVPlugin *> *_plugins;
+    NSArray<NSDictionary *> *_shelf;
 }
 
 + (instancetype)shared {
@@ -77,11 +81,18 @@ static id RunCLI(NSArray<NSString *> *args, NSString **error) {
 }
 
 - (instancetype)init {
-    if ((self = [super init])) _plugins = @[];
+    if ((self = [super init])) { _plugins = @[]; _shelf = @[]; }
     return self;
 }
 
 - (NSArray<OVPlugin *> *)plugins { return _plugins; }
+- (NSArray<NSDictionary *> *)shelf { return _shelf; }
+- (NSDictionary *)marks { return [NSUserDefaults.standardUserDefaults dictionaryForKey:kMarksKey] ?: @{}; }
+- (void)setMark:(NSString *)digest forPlugin:(NSString *)pid {
+    NSMutableDictionary *m = [[self marks] mutableCopy];
+    m[pid] = digest;
+    [NSUserDefaults.standardUserDefaults setObject:m forKey:kMarksKey];
+}
 - (BOOL)enabled { return [NSUserDefaults.standardUserDefaults boolForKey:kEnabledKey]; }
 - (void)setEnabled:(BOOL)enabled {
     [NSUserDefaults.standardUserDefaults setBool:enabled forKey:kEnabledKey];
@@ -95,8 +106,13 @@ static id RunCLI(NSArray<NSString *> *args, NSString **error) {
 
 - (void)reload:(void (^)(void))done {
     NSString *dir = [OVPaths plugins];
+    NSString *bundle = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"examples/included"];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:[self marks] options:0 error:nil];
+    NSString *marks = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *err = nil;
+        // first: an app update replaces the untouched copies it added, and the list below sees the new files
+        NSArray *shelf = bundle ? RunCLI(@[@"included", bundle, dir, marks], NULL) : nil;
         NSArray *items = RunCLI(@[@"list", dir], &err);
         NSMutableArray<OVPlugin *> *list = [NSMutableArray array];
         for (NSDictionary *it in [items isKindOfClass:NSArray.class] ? items : @[]) {
@@ -114,6 +130,17 @@ static id RunCLI(NSArray<NSString *> *args, NSString **error) {
             [list addObject:p];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
+            self->_shelf = [shelf isKindOfClass:NSArray.class] ? shelf : @[];
+            NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+            for (NSDictionary *s in self->_shelf) {
+                NSString *pid = s[@"id"], *mark = [self marks][pid];
+                if ([s[@"updated"] boolValue]) {   // agreed to the old copy: the new one is the app's own too
+                    if (mark && [[d stringForKey:TrustKey(pid)] isEqualToString:mark]) [d setObject:s[@"digest"] forKey:TrustKey(pid)];
+                    [self setMark:s[@"digest"] forPlugin:pid];
+                }
+                for (OVPlugin *p in list)
+                    if ([p.identifier isEqualToString:pid]) p.included = [s[@"state"] isEqual:@"added"];
+            }
             self->_plugins = list;
             for (OVPlugin *p in list) if ([self switchOn:p] && [self needsTrust:p]) [self turnOff:p];   // files changed: ask again
             [NSNotificationCenter.defaultCenter postNotificationName:OVPluginsDidChangeNotification object:self];
@@ -176,6 +203,31 @@ static id RunCLI(NSArray<NSString *> *args, NSString **error) {
     });
 }
 
+- (void)addIncluded:(NSString *)identifier allowNetwork:(BOOL)allowNetwork completion:(void (^)(NSString *))done {
+    NSDictionary *item = nil;
+    for (NSDictionary *s in _shelf) if ([s[@"id"] isEqual:identifier]) item = s;
+    NSString *state = item[@"state"];
+    if (!item || [state isEqual:@"other"] || [state isEqual:@"changed"]) {
+        done(L(@"Another plugin with this name is installed. Remove it first."));
+        return;
+    }
+    void (^finish)(void) = ^{
+        OVPlugin *p = [self pluginWithId:identifier];
+        if (!p.included) { done(L(@"The plugin could not be installed.")); return; }
+        [self setMark:item[@"digest"] forPlugin:identifier];
+        if (!self.enabled)   // nothing of someone else's starts working again by this press
+            for (OVPlugin *other in self.plugins)
+                if (!other.included && [self switchOn:other]) [self turnOff:other];
+        [self trust:p allowNetwork:allowNetwork];
+        self.enabled = YES;
+        done(nil);
+    };
+    if ([state isEqual:@"added"]) { [self reload:finish]; return; }
+    [self installFolder:item[@"source"] completion:^(NSString *pid, NSString *err) {
+        if (pid) finish(); else done(err);
+    }];
+}
+
 - (void)remove:(OVPlugin *)p {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *pid = p.identifier;
@@ -184,10 +236,32 @@ static id RunCLI(NSArray<NSString *> *args, NSString **error) {
     if ([fm fileExistsAtPath:data]) [fm trashItemAtURL:[NSURL fileURLWithPath:data] resultingItemURL:nil error:nil];
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     for (NSString *k in @[EnabledKey(pid), TrustKey(pid), NetKey(pid)]) [d removeObjectForKey:k];
+    NSMutableDictionary *marks = [[self marks] mutableCopy];
+    [marks removeObjectForKey:pid];
+    [d setObject:marks forKey:kMarksKey];
     [self reload:nil];
 }
 
 #pragma mark Running
+
+/// The files of a "files" input: a take of the history goes with its text, voice and date.
+- (NSArray *)takesFor:(NSArray *)paths {
+    NSDateFormatter *day = [NSDateFormatter new];
+    day.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    day.dateFormat = @"yyyy-MM-dd";
+    NSMutableArray *out = [NSMutableArray array];
+    for (id path in paths) {
+        if (![path isKindOfClass:NSString.class]) { [out addObject:path]; continue; }
+        NSDictionary *take = @{@"path": path};
+        for (OVGeneration *g in OVHistory.shared.all)
+            if ([g.path isEqualToString:path]) {
+                take = @{@"path": path, @"text": g.text ?: @"", @"voice": g.voiceName ?: @"", @"date": [day stringFromDate:g.date] ?: @""};
+                break;
+            }
+        [out addObject:take];
+    }
+    return out;
+}
 
 - (OVJob *)submit:(OVPlugin *)p action:(NSString *)action inputs:(NSDictionary *)inputs error:(NSString **)error {
     if (![self isActive:p]) {
@@ -197,7 +271,12 @@ static id RunCLI(NSArray<NSString *> *args, NSString **error) {
     NSDictionary *a = nil;
     for (NSDictionary *x in p.actions) if ([x[@"id"] isEqualToString:action]) a = x;
     if (!a) { if (error) *error = L(@"The plugin has no such action."); return nil; }
-    NSDictionary *req = @{@"plugin": p.identifier, @"action": action, @"inputs": inputs ?: @{},
+    NSMutableDictionary *given = [inputs mutableCopy] ?: [NSMutableDictionary dictionary];
+    for (NSDictionary *in in a[@"inputs"]) {
+        NSArray *paths = [in[@"type"] isEqual:@"files"] ? given[in[@"name"]] : nil;
+        if ([paths isKindOfClass:NSArray.class]) given[in[@"name"]] = [self takesFor:paths];
+    }
+    NSDictionary *req = @{@"plugin": p.identifier, @"action": action, @"inputs": given,
                           @"title": [NSString stringWithFormat:@"%@ — %@", p.name, a[@"label"] ?: action]};
     return [OVJobs.shared submitKind:OVJobKindPlugin request:req origin:[@"plugin:" stringByAppendingString:p.identifier]
                             onFinish:nil error:error];
@@ -240,9 +319,12 @@ static OVProcessSpec *Failing(NSString *message) {
     for (NSDictionary *a in p.actions) {
         if (![a[@"id"] isEqualToString:action]) continue;
         for (NSDictionary *in in a[@"inputs"]) {
-            NSString *path = given[in[@"name"]];
-            if ([in[@"type"] isEqualToString:@"audio"] && [path isKindOfClass:NSString.class] && path.isAbsolutePath)
-                [args addObject:path];
+            id v = given[in[@"name"]];
+            NSArray *values = [in[@"type"] isEqual:@"audio"] ? @[v ?: @""] : [in[@"type"] isEqual:@"files"] && [v isKindOfClass:NSArray.class] ? v : @[];
+            for (id item in values) {
+                NSString *path = [item isKindOfClass:NSDictionary.class] ? item[@"path"] : item;
+                if ([path isKindOfClass:NSString.class] && path.isAbsolutePath) [args addObject:path];
+            }
         }
     }
     NSDictionary *launch = RunCLI(args, &err);

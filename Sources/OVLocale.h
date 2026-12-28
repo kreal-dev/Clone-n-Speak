@@ -20,6 +20,7 @@ NSString *L(NSString *english);
 + (NSArray<NSString *> *)speechLanguages;          // sorted by localized name
 + (NSArray<NSString *> *)pinnedSpeechLanguages;    // shown first: uk, en, ru
 + (NSString *)nameForLanguage:(NSString *)code;    // in the UI language
++ (NSString *)spokenLanguage:(NSString *)code;     // the same inside a sentence: "English", «по-английски»
 /// Most likely language of `text` among the supported ones, or nil when unsure.
 + (nullable NSString *)detectLanguage:(NSString *)text;
 /// The language setting: a code, or "auto".

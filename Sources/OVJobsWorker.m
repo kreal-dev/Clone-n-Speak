@@ -3,6 +3,7 @@
 #import "OVWorker.h"
 #import "OVStore.h"
 #import "OVLocale.h"
+#import "OVVoxTraining.h"
 
 @interface OVWorkerJobRunner : NSObject <OVJobRunner>
 @end
@@ -93,6 +94,9 @@ static NSString *OVShortText(NSDictionary *r, NSString *fmt) {
              onSuccess:^(OVJob *job) {
         if ([job.origin isEqualToString:@"app"]) [[OVHistory shared] recordJob:job];
     }];
+    [jobs registerKind:@"design" lane:OVJobLaneCompute retryable:YES
+                 title:^NSString *(NSDictionary *r) { return L(@"Creating voices"); }
+               factory:OVWorkerRunnerFactory() onSuccess:nil];
     [jobs registerKind:@"clone" lane:OVJobLaneCompute retryable:YES
                  title:^NSString *(NSDictionary *r) { return L(@"Voice cloning"); }
                factory:OVWorkerRunnerFactory() onSuccess:nil];
@@ -111,6 +115,10 @@ static NSString *OVShortText(NSDictionary *r, NSString *fmt) {
         NSString *n = [r[@"_name"] isKindOfClass:NSString.class] ? r[@"_name"] : @"";
         return n.length ? [NSString stringWithFormat:L(@"Audio tools: %@"), n] : L(@"Audio tools");
     } factory:OVWorkerRunnerFactory() onSuccess:nil];
+    [jobs registerKind:@"subtitles" lane:OVJobLaneCompute retryable:YES
+                 title:^NSString *(NSDictionary *r) { return OVShortText(r, L(@"Subtitles: %@")); }
+               factory:OVWorkerRunnerFactory() onSuccess:nil];
+    [OVVoxTraining registerJobKind];
     [jobs registerKind:OVJobKindInstall lane:OVJobLaneNetwork retryable:YES
                  title:^NSString *(NSDictionary *r) { return L(@"Installing components"); }
                factory:OVWorkerRunnerFactory() onSuccess:nil];

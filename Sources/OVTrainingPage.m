@@ -14,6 +14,8 @@
 #import "OVTheme.h"
 #import "OVWorker.h"
 #import "OVYouTubeSheet.h"
+#import "OVVoxTraining.h"
+#import "OVModels.h"
 #import "OVTrainingModel.h"
 #import "OVRvcStore.h"
 #import <AVFoundation/AVFoundation.h>
@@ -231,6 +233,9 @@ static double AudioSeconds(NSURL *url) {
 
 @interface OVTrainingPage () <NSTextFieldDelegate>
 // gates
+@property OVSegmented *kind;
+@property OVVoxTraining *vox;   // the VoxCPM2 half
+@property NSView *rvcPane;
 @property BOOL mainReady;
 @property NSMutableDictionary<NSNumber *, NSNumber *> *rateReady;
 @property NSMutableDictionary<NSNumber *, NSView *> *rateGates;
@@ -267,6 +272,7 @@ static double AudioSeconds(NSURL *url) {
 @property NSButton *stopButton, *useBestButton;
 @property (weak) OVJob *job;
 @property (copy) NSString *jobName;
+@property (copy) NSString *otherRun;   // the last state seen of a training this page did not start
 @property NSInteger useBestEpoch;       // > 0: after the stop, export this epoch
 @property (copy) NSDictionary *jobSettings;
 @property NSTimer *timer;
@@ -437,7 +443,15 @@ static double AudioSeconds(NSURL *url) {
     self.resultCard = OVStepCard(5, @"checkmark.seal", L(@"Result"), nil, OVFillStack(@[self.resultHeadline, self.moreRow, self.runsStack], 12));
 
     self.body = OVFillStack(@[OVStepCard(1, @"waveform.badge.plus", L(@"Dataset"), nil, c1), self.checkCard, trainCard, self.progressCard, self.resultCard], 16);
-    self.view = OVPageScroll(@[OVPageHeader(L(@"Training"), L(@"Train an RVC voice from your own recordings."), OVProBadge()), gate, self.body]);
+    self.kind = [OVSegmented segmentedWithItems:@[@[L(@"For speech: VoxCPM2"), @"waveform"], @[L(@"For Convert and Realtime: RVC"), @"arrow.triangle.2.circlepath"]]];
+    self.kind.target = self;
+    self.kind.action = @selector(kindPicked:);
+    self.kind.accessibilityLabel = L(@"Training");
+    self.vox = [OVVoxTraining new];
+    self.rvcPane = OVFillStack(@[gate, self.body], 16);
+    self.view = OVPageScroll(@[OVPageHeader(L(@"Training"), L(@"Teach the app a voice from your own recordings."), OVProBadge()), self.kind, self.vox.view, self.rvcPane]);
+    NSString *kind = [NSUserDefaults.standardUserDefaults stringForKey:@"trainingKind"];   // until the user picks: RVC, as before, unless VoxCPM2 is here
+    [self showKind:(kind ? [kind isEqualToString:@"rvc"] : OVModels.shared.voxModel == nil) ? 1 : 0];
 
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(jobsChanged:) name:OVJobsDidChangeNotification object:nil];
@@ -451,10 +465,22 @@ static double AudioSeconds(NSURL *url) {
     [self updateEnabled];
 }
 
+- (void)showKind:(NSInteger)kind {
+    self.kind.selectedIndex = kind;
+    self.vox.view.hidden = kind == 1;
+    self.rvcPane.hidden = kind != 1;
+}
+
+- (void)kindPicked:(OVSegmented *)s {
+    [NSUserDefaults.standardUserDefaults setObject:s.selectedIndex == 1 ? @"rvc" : @"vox" forKey:@"trainingKind"];
+    [self showKind:s.selectedIndex];
+}
+
 #pragma mark - Appearing
 
 - (void)viewWillAppear {
     [super viewWillAppear];
+    [self.vox refresh];
     [OVRvcStore.shared rescanInBackground];
     [self refreshRuns];
     [self adoptRunningJob];
@@ -471,6 +497,7 @@ static double AudioSeconds(NSURL *url) {
     NSDictionary<NSString *, NSString *> *env = NSProcessInfo.processInfo.environment;
     NSString *folder = env[@"OV_TRAINING_FOLDER"];
     if (!folder.length || self.entries.count || self.job) return;
+    [self showKind:1];
     if (env[@"OV_TRAINING_NAME"].length) { self.nameField.stringValue = env[@"OV_TRAINING_NAME"]; [self controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:self.nameField]]; }
     if (env[@"OV_TRAINING_EPOCHS"].length) { self.epochsRow.value = env[@"OV_TRAINING_EPOCHS"].doubleValue; self.epochsTouched = YES; [self updateEpochHint]; }
     if (env[@"OV_TRAINING_SAVE"].length) self.saveRow.value = env[@"OV_TRAINING_SAVE"].doubleValue;
@@ -931,6 +958,7 @@ static double AudioSeconds(NSURL *url) {
 #pragma mark - Progress
 
 - (void)adoptRunningJob {
+    for (OVJob *j in OVJobs.shared.all) if (j.active && [j.kind isEqualToString:OVProKindRvcTrain]) [self showKind:1];   // the page opens on what is running
     if (self.job.active) return;
     for (OVJob *j in OVJobs.shared.all) {
         if (!j.active) continue;
@@ -1036,7 +1064,13 @@ static double AudioSeconds(NSURL *url) {
     OVJob *job = n.object;
     if (![job isKindOfClass:OVJob.class]) { [self refreshProgress]; return; }
     if (job == self.reviewJob) { [self reviewChanged:job]; return; }
-    if (job != self.job) return;
+    if (job != self.job) {
+        if ([job.kind isEqualToString:OVProKindRvcTrain]) {   // a retry from the Tasks page: redraw when it starts or ends, not on progress
+            NSString *now = [NSString stringWithFormat:@"%@ %d", job.identifier, job.active];
+            if (![now isEqualToString:self.otherRun]) { self.otherRun = now; [self refreshRuns]; }
+        }
+        return;
+    }
     [self refreshProgress];
     if (job.active) { [self updateEnabled]; return; }
     [self trainingFinished:job];
@@ -1143,7 +1177,7 @@ static double AudioSeconds(NSURL *url) {
     NSString *meta = [NSString stringWithFormat:L(@"%ld epochs · %@"), (long)[r[@"epochs"] integerValue], GB([r[@"bytes"] unsignedLongLongValue])];
     NSTextField *sub = OVLabel(meta, 13, NSFontWeightRegular, OVColor(OVRoleMuted));
     NSMutableArray *buttons = [NSMutableArray array];
-    BOOL job = self.running;
+    BOOL job = self.running || [self training:name];
     if (interrupted) [buttons addObject:[self runButton:L(@"Continue") symbol:@"play.fill" action:@selector(continueRun:) name:name enabled:!job]];
     if (done && [r[@"has_model"] boolValue]) {
         [buttons addObject:[self runButton:L(@"Try in Convert") symbol:@"arrow.right.circle" action:@selector(tryRun:) name:name enabled:YES]];
@@ -1152,6 +1186,7 @@ static double AudioSeconds(NSURL *url) {
     if ([r[@"has_checkpoints"] boolValue] && !interrupted)
         [buttons addObject:[self runButton:[NSString stringWithFormat:L(@"Free %@"), GB([r[@"checkpoint_bytes"] unsignedLongLongValue])] symbol:@"trash" action:@selector(freeRun:) name:name enabled:!job]];
     [buttons addObject:[self runButton:L(@"Reveal") symbol:@"folder" action:@selector(revealRun:) name:name enabled:YES]];
+    [buttons addObject:[self runButton:L(@"Delete") symbol:@"trash" action:@selector(deleteRun:) name:name enabled:!job]];
     OVFlowRow *flow = [OVFlowRow new];
     [flow setItems:buttons];
     NSStackView *head = OVHStack(@[title, badge, OVSpacer(), sub], 10);
@@ -1186,8 +1221,12 @@ static double AudioSeconds(NSURL *url) {
     OVNavigate(@"convert");
 }
 
+/// This run is queued or training now, whoever started it (this page or a retry on the Tasks page).
+- (BOOL)training:(NSString *)name { return [OVJobs.shared hasActiveJobOfKind:OVProKindRvcTrain name:name]; }
+
 - (void)freeRun:(NSButton *)b {
     NSString *name = b.identifier;
+    if ([self training:name]) { [self refreshRuns]; return; }
     NSDictionary *r = [self runNamed:name];
     NSAlert *a = [NSAlert new];
     a.messageText = [NSString stringWithFormat:L(@"Free %@ used by %@?"), GB([r[@"checkpoint_bytes"] unsignedLongLongValue]), name];
@@ -1195,8 +1234,28 @@ static double AudioSeconds(NSURL *url) {
     [a addButtonWithTitle:L(@"Cancel")];
     [a addButtonWithTitle:L(@"Delete")];
     void (^go)(NSModalResponse) = ^(NSModalResponse resp) {
-        if (resp != NSAlertSecondButtonReturn) return;
+        if (resp != NSAlertSecondButtonReturn || [self training:name]) return;
         [OVTrainingModel removeCheckpointsInFolder:[OVPaths.rvcTraining stringByAppendingPathComponent:name]];
+        [self refreshRuns];
+    };
+    if (self.view.window) [a beginSheetModalForWindow:self.view.window completionHandler:go]; else go([a runModal]);
+}
+
+/// Moves the run's training folder to the Trash; the finished voice in rvcModels stays.
+- (void)deleteRun:(NSButton *)b {
+    NSString *name = b.identifier;
+    if (!name.length || [name containsString:@"/"] || [name containsString:@".."] || self.running) return;
+    if ([self training:name]) { [self refreshRuns]; return; }
+    NSAlert *a = [NSAlert new];
+    a.messageText = [NSString stringWithFormat:L(@"Delete “%@”?"), name];
+    a.informativeText = L(@"The files will be moved to the Trash.");
+    [a addButtonWithTitle:L(@"Cancel")];
+    [a addButtonWithTitle:L(@"Delete")];
+    void (^go)(NSModalResponse) = ^(NSModalResponse resp) {
+        if (resp != NSAlertSecondButtonReturn || self.running || [self training:name]) return;
+        NSError *err = nil;
+        NSURL *folder = [NSURL fileURLWithPath:[OVPaths.rvcTraining stringByAppendingPathComponent:name]];
+        if (![NSFileManager.defaultManager trashItemAtURL:folder resultingItemURL:nil error:&err] && err) [[NSAlert alertWithError:err] runModal];
         [self refreshRuns];
     };
     if (self.view.window) [a beginSheetModalForWindow:self.view.window completionHandler:go]; else go([a runModal]);
@@ -1207,6 +1266,7 @@ static double AudioSeconds(NSURL *url) {
     NSString *name = b.identifier;
     NSDictionary *r = [self runNamed:name];
     if (!r || self.running) return;
+    if ([self training:name]) { [self refreshRuns]; return; }
     NSMutableDictionary *s = [[self currentSettings] mutableCopy];
     NSDictionary *info = ReadJSON([[OVPaths.rvcTraining stringByAppendingPathComponent:name] stringByAppendingPathComponent:@".cns-run.json"]);
     if (info) [s addEntriesFromDictionary:info];

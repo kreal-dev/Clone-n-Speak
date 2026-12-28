@@ -1,0 +1,5 @@
+"The sample is long. Download Whisper on the Models page, or cut it to 20 s with Trim edges." = "Образец длинный. Скачайте Whisper на странице «Модели» или обрежьте его до 20 с кнопкой «Обрезать».";
+"Does the text match the new recording?" = "Текст совпадает с новой записью?";
+"Whisper is not downloaded, so the app can’t check it. If this text belongs to the previous sample, correct it first." = "Whisper не скачан, поэтому приложение не может это проверить. Если это текст прошлого образца, сначала исправьте его.";
+"Correct the text" = "Исправить текст";
+"The text matches" = "Текст совпадает";

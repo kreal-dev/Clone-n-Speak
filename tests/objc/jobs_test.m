@@ -635,6 +635,26 @@ static void testErrorCodeIsDedicatedAndPersisted(void) {
     ASSERT(plain.errorCode == nil && plain.result == nil);
 }
 
+// what must not be deleted: the run of a queued or running job, also one started again from the Tasks page
+static void testActiveByName(void) {
+    gRunners = [NSMutableDictionary dictionary];
+    OVJobs *jobs = [OVJobs jobsWithRoot:tempDir()];
+    registerManual(jobs, @"rvc_train", OVJobLaneCompute, YES);
+    ASSERT(![jobs hasActiveJobOfKind:@"rvc_train" name:@"myvoice"]);
+    OVJob *a = [jobs submitKind:@"rvc_train" request:@{@"name": @"myvoice"} origin:@"app" onFinish:nil error:nil];
+    ASSERT([jobs hasActiveJobOfKind:@"rvc_train" name:@"myvoice"]);
+    ASSERT([jobs hasActiveJobOfKind:@"rvc_train" name:@"MyVoice"], "the folder is the same");
+    ASSERT(![jobs hasActiveJobOfKind:@"rvc_train" name:@"other"]);
+    ASSERT(![jobs hasActiveJobOfKind:@"voxtrain" name:@"myvoice"]);
+    [jobs stop:a];
+    ASSERT(waitUntil(5, ^BOOL{ return !a.active; }));
+    ASSERT(![jobs hasActiveJobOfKind:@"rvc_train" name:@"myvoice"], "finished: may be deleted");
+    OVJob *again = [jobs retry:a];
+    ASSERT(again && [jobs hasActiveJobOfKind:@"rvc_train" name:@"myvoice"], "retried from the Tasks page");
+    [jobs stop:again];
+    waitUntil(5, ^BOOL{ return !again.active; });
+}
+
 int main(void) {
     @autoreleasepool {
         setenv("OV_DATA_DIR", tempDir().fileSystemRepresentation, 1);   // Support/Outputs/voices of the test live here
@@ -646,7 +666,7 @@ int main(void) {
             testRetryUsesRawRequestInSessionAndRefusesAfterRelaunch, testStopBeforeLaunchEndsAtOnce, testBeforeStartTimesOut,
             testForcedStopKillsAtOnce, testStragglerAfterStop, testStragglerAfterForcedKill, testNilRunnerFailsJob, testStderrCrlfAndInvalidBytesAreKept, testRegisterAgainReplaces,
             testFilesAreOwnerOnly, testLogIsCapped, testProgressIsThrottled, testStopAllAndWait, testRemoveAndClearFinished,
-            testErrorCodeIsDedicatedAndPersisted,
+            testErrorCodeIsDedicatedAndPersisted, testActiveByName,
         };
         for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) tests[i]();
         if (gFailures) { fprintf(stderr, "%d assertion(s) failed\n", gFailures); return 1; }

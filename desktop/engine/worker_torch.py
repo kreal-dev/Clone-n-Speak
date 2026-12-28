@@ -10,7 +10,7 @@ functions that touch MLX:
   voice likeness     the same ECAPA network, on torch
   audio reading      soundfile, else ffmpeg
 
-and adds the second speech engine, VoxCPM2 (vox_engine.py), plus subtitles and the LoRA dataset builder.
+and runs the second speech engine, VoxCPM2 (vox_engine.py), for Sources/cns_vox.py.
 The line protocol is the one worker.py documents. Voice profiles (.npz) are interchangeable with the Mac app.
 """
 import json
@@ -43,13 +43,6 @@ T, status, emit = W.T, W.status, W.emit
 W._RU.update({
     "Loading the voice model…": "Загрузка модели голоса…",
     "Loading Whisper on {dev}…": "Загрузка Whisper ({dev})…",
-    "Loading VoxCPM2…": "Загрузка VoxCPM2…",
-    "VoxCPM2 is not installed. Download it on the Models page.": "VoxCPM2 не установлена. Скачайте её на странице «Модели».",
-    "Describe the voice first: VoxCPM2 creates it from your words.": "Сначала опишите голос: VoxCPM2 создаст его по вашим словам.",
-    "Listening for the subtitles…": "Слушаю запись для субтитров…",
-    "Cutting the recordings into phrases…": "Режу записи на фразы…",
-    "Writing down phrase {i} of {n}…": "Записываю текст фразы {i} из {n}…",
-    "The recordings have too little speech. Add at least a minute.": "В записях слишком мало речи. Добавьте хотя бы минуту.",
     " — not enough video memory: close other apps that use the graphics card or switch the engine to CPU in Settings.":
         " — не хватает видеопамяти: закройте другие программы, занимающие видеокарту, или переключите движок на процессор в «Настройках».",
 })
@@ -175,23 +168,29 @@ def load_prompt(voice, tts):
 W._GEN_KEYS = {k: k for k in W._GEN_KEYS}  # torch OmniVoice uses the app's own parameter names
 
 
-def _speak(tts, text, language, prompt, gen, speed=1.0, seed=None, pitch=0.0, melody=1.0):
+def _speak(tts, text, language, prompt, gen, speed=1.0, seed=None, pitch=0.0, melody=1.0, trim=True):
     import numpy as np
     import torch
     if seed is not None:
         torch.manual_seed(int(seed))
     kw = dict(gen)
     # a pitch change is "speak slower, play faster" (see worker.change_pitch)
-    kw["speed"] = W._clamp((speed or 1.0) / 2 ** (pitch / 12.0), 0.55, 1.8)
+    kw["speed"] = W.model_pace(speed, pitch)
     if prompt:
         from omnivoice import VoiceClonePrompt
         kw["voice_clone_prompt"] = VoiceClonePrompt(
             ref_audio_tokens=torch.from_numpy(np.asarray(prompt["tokens"]).T.astype("int64")).to(tts.device),
             ref_text=prompt["ref_text"].replace(W.STRESS, ""), ref_rms=0.1)
-    with torch.inference_mode():
-        audio = tts.generate(text=W.encode_stress(text), language=language, **kw)[0]
+    for left in (2, 1, 0):
+        try:
+            with torch.inference_mode():
+                audio = tts.generate(text=W.stress_for_model(text, language), language=language, **kw)[0]
+            break
+        except ValueError as e:   # a silent take, now and then on a very short text: the package trims it to nothing and fails
+            if not left or "zero-size" not in str(e):
+                raise
     audio = np.asarray(audio, dtype=np.float32).squeeze()
-    return W.polish(W.scale_melody(W.change_pitch(audio, pitch), melody), pad=0.0)
+    return W.polish(W.scale_melody(W.change_pitch(audio, pitch), melody), pad=0.0, trim=trim)
 
 
 W.ensure_tts, W.build_prompt, W.load_prompt, W._speak = ensure_tts, build_prompt, load_prompt, _speak
@@ -365,24 +364,7 @@ def vox_unload():
     vox_engine.unload()
 
 
-vox_engine.bind(W, device, report_memory)
-
-
-def cmd_synth(req):
-    return vox_engine.cmd_synth(req) if req.get("engine") == "voxcpm2" else _omni_synth(req)
-
-
-_omni_synth = W.cmd_synth
-
-
-# --------------------------------------------------------------------------
-# Subtitles and the LoRA dataset
-# --------------------------------------------------------------------------
-import subtitles  # noqa: E402
-import dataset  # noqa: E402
-
-subtitles.bind(W)
-dataset.bind(W)
+vox_engine.bind(W, device)
 
 
 def cmd_hello(req):
@@ -398,13 +380,7 @@ def cmd_hello(req):
     return out
 
 
-def cmd_unload(req):
-    vox_unload()
-    return W.cmd_unload(req)
-
-
-W.COMMANDS.update({"hello": cmd_hello, "synth": cmd_synth, "unload": cmd_unload,
-                   "subtitles": subtitles.cmd_subtitles, "prepare_dataset": dataset.cmd_prepare_dataset})
+W.COMMANDS["hello"] = cmd_hello
 core.bind(emit=emit, status=status, free=lambda: (W.unload_tts(), W.unload_stt(), vox_unload()))
 
 
@@ -441,7 +417,7 @@ def _seed_stop():
         _seed = None
 
 
-def convert_voice(spec, audio, target):
+def convert_voice(spec, audio, target, steps=50):
     """The native narrator of pronunciation training: Seed-VC re-voices `audio` with the voice of the `target` recording.
     One process for all phrases of a training: loading Seed-VC takes longer than converting a phrase."""
     global _seed
@@ -453,13 +429,13 @@ def convert_voice(spec, audio, target):
     with tempfile.TemporaryDirectory() as tmp:
         source, ref = os.path.join(tmp, "source.wav"), os.path.join(tmp, "target.wav")
         W.write_wav(source, audio)
-        W.write_wav(ref, W.load_mono(target)[: SR * 25])
+        W.write_wav(ref, W.cns_studio.best_part(W, W.load_mono(target)))
         if _seed is None or _seed.poll() is not None:
             cmd = seed.wrap_command(root, [sys.executable, "inference.py", "--serve"], tempfile.gettempdir())
             _seed = subprocess.Popen(cmd, cwd=os.path.join(root, "seedvc", "seed-vc"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                      encoding="utf-8", env=seed.child_env(root, tempfile.gettempdir()), **media.NO_WINDOW)
         try:
-            _seed.stdin.write(json.dumps(seed.build_args(source, ref, tmp)[1:]) + "\n")
+            _seed.stdin.write(json.dumps(seed.build_args(source, ref, tmp, steps=steps)[1:]) + "\n")
             _seed.stdin.flush()
             answer = _seed.stdout.readline().strip()
         except OSError:   # it died: its log is on stderr
@@ -471,6 +447,22 @@ def convert_voice(spec, audio, target):
         return W.load_mono(os.path.join(tmp, out[0]))
 
 
+def convert_voices(spec, waves, target, passes=1, keep=False, note=None):
+    """Accent removal at speech time: the same serving process, `passes` times over every take."""
+    try:
+        for _ in range(passes):
+            done = []
+            for i, w in enumerate(waves):
+                if note:
+                    status(note(i + 1, len(waves)))
+                done.append(convert_voice(spec, w, target, steps=25))   # as on the Mac; training keeps 50
+            waves = done
+        return waves
+    finally:
+        if not keep:   # it takes several GB next to the speech model
+            _seed_stop()
+
+
 def _train_voice(req, _train=W.COMMANDS["train_voice"]):
     try:
         return _train(req)
@@ -480,6 +472,8 @@ def _train_voice(req, _train=W.COMMANDS["train_voice"]):
 
 W.COMMANDS["train_voice"] = _train_voice
 W.convert_voice = convert_voice
+W.convert_voices = convert_voices
+W.close_seedvc = _seed_stop   # "Unload" frees it too
 
 
 if __name__ == "__main__":

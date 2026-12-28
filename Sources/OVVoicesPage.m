@@ -13,6 +13,10 @@
 #import "OVTrim.h"
 #import "OVMoodsCard.h"
 #import "OVMineSheet.h"
+#import "OVVoiceImport.h"
+#import "OVYouTubeSheet.h"
+#import "OVVox.h"
+#import "OVVoiceSample.h"
 #import <AVFAudio/AVFAudio.h>
 #import <AVFoundation/AVFoundation.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -23,6 +27,15 @@ static NSTimeInterval RecordLimit(void) {
     double v = [[NSUserDefaults.standardUserDefaults stringForKey:@"recordLimit"] doubleValue];
     return v >= 5 ? v : 60;
 }
+
+/// OmniVoice is not downloaded and VoxCPM2 is: it reads the sample and its text itself, no voice profile is made.
+static BOOL VoxOnly(void) { return ![OVSettings modelSpec] && [OVModels shared].voxModel.localPath != nil; }
+
+/// Whether the voice can be spoken with right now.
+static BOOL VoiceCloned(OVVoice *v) { return v.ready || (![OVSettings modelSpec] && v.refText.length && [OVVox canUse:v]); }
+
+/// The words on the big button; the hints name it by them.
+static NSString *CloneTitle(OVVoice *v) { return VoiceCloned(v) ? L(@"Re-clone voice") : L(@"Clone voice"); }
 
 /// Page background that takes an audio file dropped anywhere on it.
 @interface OVAudioDropView : NSStackView
@@ -50,7 +63,9 @@ static NSTimeInterval RecordLimit(void) {
 @property NSStackView *sampleBadge;
 @property NSTextView *refText;
 @property NSButton *recordButton, *playButton, *transcribeButton, *cloneButton, *deleteButton;
-@property NSButton *enhanceButton, *revertButton, *previewButton;
+@property NSButton *enhanceButton, *revertButton, *previewButton, *speakButton;
+@property NSTextField *accentNote, *designNote, *studioNote;
+@property NSStackView *studioRow;
 @property NSStackView *adaptedRow;
 @property NSTextField *adaptedLabel;
 @property OVMeterBar *qualityMeter;
@@ -73,6 +88,8 @@ static NSTimeInterval RecordLimit(void) {
 @property NSTextField *trimInfo, *trimWarn;
 @property NSTextField *textHint;
 @property BOOL trimming, playingSelection;
+@property NSTimeInterval trimStop;                  // playback stops here while trimming
+@property NSTimeInterval heardStart, heardEnd;      // the handles when an edge was last played
 @property (nullable, copy) NSString *trimPath;      // the file the handles belong to
 @property (nullable) NSTimer *trimTimer;
 @property (nullable) NSNumber *dfnInstalled, *musicInstalled;   // nil = not asked yet / the worker was busy
@@ -87,6 +104,7 @@ static NSTimeInterval RecordLimit(void) {
 @property NSView *recordLimitPopup;
 @property OVMoodsCard *moodsCard;
 @property NSButton *mineButton;
+@property NSButton *youtubeButton, *importButton;   // importButton: shown while there are no voices yet
 @property NSTimeInterval recordLimitUsed;
 @end
 
@@ -127,6 +145,8 @@ static NSTimeInterval RecordLimit(void) {
     self.table.intercellSpacing = NSMakeSize(0, 2);
     self.table.dataSource = self;
     self.table.delegate = self;
+    self.table.menu = [NSMenu new];
+    [self.table.menu addItemWithTitle:L(@"Show in Finder") action:@selector(showVoiceFolder:) keyEquivalent:@""].target = self;
     self.table.accessibilityLabel = L(@"My voices");
     NSScrollView *ls = [NSScrollView new];
     ls.documentView = self.table;
@@ -135,10 +155,15 @@ static NSTimeInterval RecordLimit(void) {
     ls.borderType = NSNoBorder;
     NSButton *add = OVGhostButton(L(@"New voice"), @"plus", self, @selector(newVoice:));
     NSTextField *listTitle = OVLabel(L(@"My voices"), 18, NSFontWeightBold, nil);
-    NSStackView *panel = OVVStack(@[listTitle, add, ls], 12);
+    NSButton *bring = OVGhostButton(@"", @"square.and.arrow.down", self, @selector(importVoices:));
+    bring.accessibilityLabel = L(@"Bring voices from another computer…");
+    bring.toolTip = L(@"Bring voices from another computer…");
+    NSStackView *titleRow = OVHStack(@[listTitle, OVSpacer(), bring], 8);
+    titleRow.alignment = NSLayoutAttributeCenterY;
+    NSStackView *panel = OVVStack(@[titleRow, add, ls], 12);
     panel.alignment = NSLayoutAttributeLeading;
     panel.edgeInsets = NSEdgeInsetsMake(16, 12, 12, 12);
-    OVFillWidth(@[listTitle, add, ls], panel);
+    OVFillWidth(@[titleRow, add, ls], panel);
     [ls setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
     OVBoxView *listBox = [OVBoxView boxWithFill:OVColor(OVRoleSurface) border:OVColor(OVRoleBorder) radius:12];
     [listBox addSubview:panel];
@@ -187,7 +212,10 @@ static NSTimeInterval RecordLimit(void) {
     self.mineButton = OVGhostButton(@"", @"waveform.badge.magnifyingglass", self, @selector(mineLongRecording:));
     self.mineButton.accessibilityLabel = L(@"From a long recording…");
     self.mineButton.toolTip = L(@"From a long recording: choose an interview or a podcast, the app finds where this voice speaks and picks a sample for each mood by intonation.");
-    NSStackView *playRow = OVHStack(@[self.playButton, self.refInfo, OVSpacer(), limit, self.recordButton, self.mineButton], 12);
+    self.youtubeButton = OVGhostButton(@"", @"arrow.down.circle", self, @selector(fromYouTube:));
+    self.youtubeButton.accessibilityLabel = L(@"From YouTube…");
+    self.youtubeButton.toolTip = L(@"From YouTube…");
+    NSStackView *playRow = OVHStack(@[self.playButton, self.refInfo, OVSpacer(), limit, self.recordButton, self.youtubeButton, self.mineButton], 12);
     playRow.alignment = NSLayoutAttributeCenterY;
     NSStackView *qualityRow = OVHStack(@[OVLabel(L(@"Quality"), 13, NSFontWeightMedium, OVColor(OVRoleMuted)), self.qualityMeter, OVSpacer()], 10);
     qualityRow.alignment = NSLayoutAttributeCenterY;
@@ -215,11 +243,17 @@ static NSTimeInterval RecordLimit(void) {
         if (!a) return;
         if (![[OVPlayer shared].currentPath isEqualToString:a]) [[OVPlayer shared] play:a];
         [[OVPlayer shared] seek:t];
+        weakSelf.trimStop = weakSelf.trimming && t < weakSelf.waveform.trimEnd ? weakSelf.waveform.trimEnd : 0;
     };
     self.adviceStack = OVVStack(@[], 8);
     self.compareStack = OVVStack(@[], 4);
     self.waveform.hidden = YES;
-    self.waveform.onTrimChange = ^(NSTimeInterval start, NSTimeInterval end) { [weakSelf updateTrimInfo]; };
+    self.waveform.onTrimChange = ^(NSTimeInterval start, NSTimeInterval end) {
+        [weakSelf updateTrimInfo];
+        // the edge is heard as soon as the handle stops for a moment, also while it is still held
+        [NSObject cancelPreviousPerformRequestsWithTarget:weakSelf selector:@selector(playTrimEdge) object:nil];
+        [weakSelf performSelector:@selector(playTrimEdge) withObject:nil afterDelay:0.12 inModes:@[NSRunLoopCommonModes]];
+    };
     self.trimInfo = OVLabel(@"", 13, NSFontWeightMedium, OVColor(OVRoleText));
     self.trimInfo.accessibilityLabel = L(@"Length kept");
     self.trimWarn = OVWrapLabel(@"", 13, OVColor(OVRoleWarn));
@@ -250,8 +284,16 @@ static NSTimeInterval RecordLimit(void) {
     self.playerBar = [OVPlayerBar new];
     self.playerBar.translatesAutoresizingMaskIntoConstraints = NO;
     self.playerBar.hidden = YES;
-    NSArray *audioViews = @[zone, playRow, qualityRow, self.qualityLabel, checkRow, self.waveform, self.trimStack, self.adviceStack,
-                            self.compareStack, fixRow, self.playerBar];
+    self.studioNote = OVWrapLabel(@"", 13, OVColor(OVRoleOK));
+    NSButton *before = OVSmallPill(OVGhostButton(L(@"Before"), @"play.fill", self, @selector(playStudio:)));
+    NSButton *after = OVSmallPill(OVGhostButton(L(@"After"), @"play.fill", self, @selector(playStudio:)));
+    before.identifier = @"before";
+    after.identifier = @"after";
+    self.studioRow = OVHStack(@[self.studioNote, OVSpacer(), before, after], 8);
+    self.studioRow.alignment = NSLayoutAttributeCenterY;
+    self.studioRow.hidden = YES;
+    NSArray *audioViews = @[zone, playRow, self.studioRow, qualityRow, self.qualityLabel, checkRow, self.waveform, self.trimStack,
+                            self.adviceStack, self.compareStack, fixRow, self.playerBar];
     NSStackView *audioBox = OVVStack(audioViews, 12);
     // the summary, its buttons, the waveform and the advice belong together: 8 pt
     for (NSView *v in @[self.qualityLabel, checkRow, self.waveform, self.trimStack, self.adviceStack, self.compareStack]) [audioBox setCustomSpacing:8 afterView:v];
@@ -288,10 +330,14 @@ static NSTimeInterval RecordLimit(void) {
     self.status.textColor = OVColor(OVRoleMuted);
     self.status.selectable = NO;
     [self.status setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.speakButton = OVGhostButton(L(@"Speak"), @"arrow.right", self, @selector(speak:));
+    self.accentNote = OVWrapLabel(L(@"The sample has a noticeable accent. It is removed by itself when you speak (needs the 2.7 GB download offered on the Speech page)."), 13, OVColor(OVRoleWarn));
+    self.designNote = OVWrapLabel(@"", 13, OVColor(OVRoleMuted));
     self.deleteButton = OVGhostButton(L(@"Delete voice"), @"trash", self, @selector(deleteVoice:));
     self.deleteButton.contentTintColor = OVColor(OVRoleErr);
     self.previewButton = OVGhostButton(L(@"Hear the clone"), @"play.fill", self, @selector(playPreview:));
-    NSStackView *actions = OVHStack(@[self.cloneButton, self.previewButton, self.spinner, OVSpacer()], 10);
+    self.importButton = OVGhostButton(L(@"Bring voices from another computer…"), @"square.and.arrow.down", self, @selector(importVoices:));
+    NSStackView *actions = OVHStack(@[self.cloneButton, self.speakButton, self.previewButton, self.spinner, OVSpacer(), self.importButton], 10);
     actions.alignment = NSLayoutAttributeCenterY;
     self.analysis = [NSMutableDictionary dictionary];
     self.peaksCache = [NSMutableDictionary dictionary];
@@ -299,9 +345,9 @@ static NSTimeInterval RecordLimit(void) {
     // languages this voice already speaks without the sample's accent (see OVVoice adaptsToLanguage:)
     self.adaptedLabel = OVLabel(@"", 13, NSFontWeightRegular, OVColor(OVRoleMuted));
     NSButton *adaptedListen = OVGhostButton(L(@"Listen"), nil, self, @selector(playAdapted:));
-    adaptedListen.toolTip = L(@"The phrase the voice learned this language on. Speech in that language starts from it instead of the original sample.");
+    adaptedListen.toolTip = L(@"The phrase the voice learned this language on.");
     NSButton *adaptedForget = OVGhostButton(L(@"Forget"), nil, self, @selector(forgetAdapted:));
-    adaptedForget.toolTip = L(@"Learn the pronunciation again the next time this voice speaks another language.");
+    adaptedForget.toolTip = L(@"Removes the training. Other languages still work by themselves.");
     for (NSButton *b in @[adaptedListen, adaptedForget]) {   // the small variant: 28 pt tall
         b.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
         [b.heightAnchor constraintEqualToConstant:28].active = YES;
@@ -338,7 +384,7 @@ static NSTimeInterval RecordLimit(void) {
     __weak typeof(self) wself = self;
     self.moodsCard.onMine = ^{ [wself mineLongRecording:nil]; };
     self.moodsCard.onStatus = ^(NSString *m) { wself.status.textColor = OVColor(OVRoleMuted); wself.status.stringValue = m; };
-    NSScrollView *rightScroll = OVPageScroll(@[self.headerView, voiceCard, audioCard, textCard, actions, self.status, self.adaptedRow, self.moodsCard.view]);
+    NSScrollView *rightScroll = OVPageScroll(@[self.headerView, voiceCard, audioCard, textCard, actions, self.status, self.accentNote, self.designNote, self.adaptedRow, self.moodsCard.view]);
 
     OVAudioDropView *root = [OVAudioDropView stackViewWithViews:@[left, rightScroll]];
     root.orientation = NSUserInterfaceLayoutOrientationHorizontal;
@@ -403,7 +449,8 @@ static NSTimeInterval RecordLimit(void) {
     OVVoice *v = [OVVoices shared].all[row];
     NSTableCellView *cell = [NSTableCellView new];
     NSView *icon;
-    if (v.ready) {
+    BOOL cloned = VoiceCloned(v);
+    if (cloned) {
         OVAvatar *avatar = [OVAvatar avatarWithSize:28];
         [avatar setName:v.name];
         icon = avatar;
@@ -414,7 +461,7 @@ static NSTimeInterval RecordLimit(void) {
     NSTextField *name = OVLabel(v.name, 14, NSFontWeightSemibold, nil);
     name.toolTip = v.name;
     NSString *lang = v.language ?: (v.refText.length ? [OVLocale detectLanguage:v.refText] : nil);
-    NSString *subText = !v.ready ? L(@"not cloned") :
+    NSString *subText = !cloned ? L(@"not cloned") :
         lang ? [NSString stringWithFormat:@"%@ · %@", OVFormatDuration(v.seconds), [OVLocale nameForLanguage:lang]]
              : [NSString stringWithFormat:L(@"%@ sample"), OVFormatDuration(v.seconds)];
     NSTextField *sub = OVLabel(subText, 12, NSFontWeightRegular, OVColor(OVRoleMuted));
@@ -447,8 +494,8 @@ static NSTimeInterval RecordLimit(void) {
     if (!(same && self.nameField.currentEditor)) self.nameField.stringValue = v.name ?: @"";
     [self showSampleLanguage:v.language isAuto:v.languageAuto];
     if (!(same && self.view.window.firstResponder == self.refText)) self.refText.string = v.refText ?: @"";
-    self.status.stringValue = [self hasPending] ? L(@"New sample saved. Click “Re-clone voice” to apply it.") :
-                              v.ready ? L(@"The voice is ready — you can select it on the Speech page.") :
+    self.status.stringValue = [self hasPending] && VoiceCloned(v) ? L(@"New sample saved. Click “Re-clone voice” to apply it.") :
+                              VoiceCloned(v) ? L(@"The voice is ready — you can select it on the Speech page.") :
                                         L(@"Sample saved. Enter the sample text and click “Clone voice”.");
     NSUInteger i = [[OVVoices shared].all indexOfObject:v];
     if (i != NSNotFound && self.table.selectedRow != (NSInteger)i)
@@ -469,6 +516,33 @@ static NSTimeInterval RecordLimit(void) {
     [self.view.window makeFirstResponder:self.nameField];
 }
 
+- (void)importVoices:(id)s {
+    NSOpenPanel *p = [NSOpenPanel openPanel];
+    p.canChooseFiles = NO;
+    p.canChooseDirectories = YES;
+    p.allowsMultipleSelection = NO;
+    p.showsHiddenFiles = YES;   // the voices folder of another Mac sits in Library
+    if ([p runModal] != NSModalResponseOK || !p.URL) return;
+    __weak typeof(self) w = self;
+    [OVVoiceImport importFolder:p.URL.path completion:^(NSInteger added, NSString *error) {
+        typeof(self) me = w;
+        if (!me) return;
+        if (added && !me.voice && !me.recorder.recording) [me showVoice:[OVVoices shared].all.firstObject];
+        [me refreshButtons];
+        me.status.stringValue = error ?: (added ? [NSString stringWithFormat:L(@"Voices added: %ld"), (long)added] : L(@"Nothing new in this folder."));
+        if (error) me.status.textColor = OVColor(OVRoleErr);   // after the text: a new text goes back to muted
+    }];
+}
+
+/// The audio of a YouTube video as the sample (a draft file until it is copied into the voice).
+- (void)fromYouTube:(id)s {
+    [self stopRecording];
+    __weak typeof(self) w = self;
+    [OVYouTubeSheet presentOnWindow:self.view.window destinationDirectory:[self draftPath:@"youtube"] completion:^(NSURL *file) {
+        if (file.path.length) [w importDropped:file.path];
+    }];
+}
+
 /// New sample for an already cloned voice: kept next to it until re-cloning succeeds.
 - (NSString *)pendingPath { return [self.voice.folder stringByAppendingPathComponent:@"reference.new.wav"]; }
 - (BOOL)hasPending { return self.voice && [NSFileManager.defaultManager fileExistsAtPath:[self pendingPath]]; }
@@ -485,7 +559,6 @@ static NSTimeInterval RecordLimit(void) {
 
 /// `fresh`: a new recording or import, not the improved or restored version of the current one.
 - (BOOL)keepSample:(NSString *)wav fresh:(BOOL)fresh {
-    NSFileManager *fm = NSFileManager.defaultManager;
     if (!self.voice) {
         NSString *name = [self.nameField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
         OVVoice *v = [[OVVoices shared] createNamed:name.length ? name : L(@"Untitled")];
@@ -494,17 +567,11 @@ static NSTimeInterval RecordLimit(void) {
         v.language = v.languageAuto ? nil : [self sampleLanguage];
         self.voice = v;
     }
-    NSString *dst = self.voice.ready ? [self pendingPath] : self.voice.referencePath;
-    [fm removeItemAtPath:dst error:nil];
-    // The kept original belonged to the sample being replaced; a stale one would later be
-    // "restored" instead of this sample, and would stop a long new recording from being kept.
-    if (fresh) [fm removeItemAtPath:[self originalPath] error:nil];
     NSError *err = nil;
-    if (![fm copyItemAtPath:wav toPath:dst error:&err]) {
+    if (!OVKeepSample(self.voice, wav, fresh, [OVSettings modelSpec] != nil, &err)) {
         self.status.stringValue = [NSString stringWithFormat:L(@"Couldn’t save the sample: %@"), err.localizedDescription ?: @"?"];
         return NO;
     }
-    if (!self.voice.ready) self.voice.seconds = OVAudioDuration(dst);
     [self.voice save];
     [[OVVoices shared] reload];
     [self setHeadingText:self.voice.name];
@@ -521,6 +588,18 @@ static NSTimeInterval RecordLimit(void) {
     [self.table reloadData];
     NSUInteger i = [[OVVoices shared].all indexOfObject:self.voice];
     if (i != NSNotFound) [self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
+}
+
+/// The folder follows the name once it is typed, not at every letter.
+- (void)controlTextDidEndEditing:(NSNotification *)n {
+    // later: a click on another row ends the editing, and the list must not reload in the middle of it
+    if (n.object == self.nameField && self.voice) dispatch_async(dispatch_get_main_queue(), ^{ [[OVVoices shared] tidy]; });
+}
+
+- (void)showVoiceFolder:(id)s {
+    NSInteger row = self.table.clickedRow;
+    if (row < 0 || row >= (NSInteger)[OVVoices shared].all.count) return;
+    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:[OVVoices shared].all[row].folder]]];
 }
 
 - (void)textDidChange:(NSNotification *)n {
@@ -548,7 +627,7 @@ static NSTimeInterval RecordLimit(void) {
     BOOL busy = [OVWorker shared].busy;
     BOOL recording = self.recorder.recording;
     NSString *audio = [self currentAudio];
-    BOOL engine = OVEverythingReady();
+    BOOL engine = OVEverythingReady() || (VoxOnly() && [OVRuntime shared].state == OVRuntimeReady);
     if (self.trimming && (!audio || ![audio isEqualToString:self.trimPath])) [self endTrim];   // another voice or another file
 
     if (audio) {
@@ -569,6 +648,8 @@ static NSTimeInterval RecordLimit(void) {
         self.recordButton.image = [NSImage imageWithSystemSymbolName:@"mic.fill" accessibilityDescription:nil];
     }
     self.recordButton.enabled = !busy;
+    self.youtubeButton.enabled = !busy && !recording;
+    self.importButton.hidden = [OVVoices shared].all.count > 0;
     ((NSControl *)self.recordLimitPopup).enabled = !recording;
     BOOL playing = audio && [[OVPlayer shared].currentPath isEqualToString:audio] && [OVPlayer shared].playing;
     self.playButton.accessibilityLabel = playing ? L(@"Stop") : L(@"Listen");
@@ -581,7 +662,12 @@ static NSTimeInterval RecordLimit(void) {
     self.transcribeButton.title = asr ? L(@"Transcribe automatically") : L(@"Transcribe (download Whisper…)");
 
     self.cloneButton.enabled = audio && engine && !busy && !recording;
-    self.cloneButton.title = self.voice.ready ? L(@"Re-clone voice") : L(@"Clone voice");
+    self.cloneButton.title = CloneTitle(self.voice);
+    self.speakButton.hidden = !VoiceCloned(self.voice);
+    self.accentNote.hidden = !self.voice.accented;
+    [self showStudio];
+    self.designNote.hidden = !self.voice.design.length;
+    self.designNote.stringValue = self.voice.design.length ? [NSString stringWithFormat:L(@"Made by VoxCPM2 from: “%@”"), self.voice.design] : @"";
     self.deleteButton.hidden = self.voice == nil;
     self.deleteButton.enabled = !busy;
     if (busy) [self.spinner startAnimation:nil]; else [self.spinner stopAnimation:nil];
@@ -598,8 +684,25 @@ static NSTimeInterval RecordLimit(void) {
     NSMutableArray *learned = [NSMutableArray array];
     for (NSString *code in self.voice.adaptedLanguages) [learned addObject:[OVLocale nameForLanguage:code]];
     self.adaptedRow.hidden = learned.count == 0;
-    self.adaptedLabel.stringValue = [NSString stringWithFormat:L(@"Speaks without the sample’s accent: %@"), [learned componentsJoinedByString:@", "]];
+    self.adaptedLabel.stringValue = [NSString stringWithFormat:L(@"Trained: %@"), [learned componentsJoinedByString:@", "]];
     [self analyzeIfNeeded:audio];
+}
+
+/// "Recording cleaned: …" with only what was really done, and the recording before and after.
+- (void)showStudio {
+    NSDictionary *studio = [self hasPending] ? nil : self.voice.studio;
+    self.studioRow.hidden = studio == nil;
+    if (!studio) return;
+    NSDictionary *words = @{@"noise": L(@"noise removed"), @"hum": L(@"hum removed"), @"silence": L(@"silence trimmed"),
+                            @"volume": L(@"volume evened out"), @"tone": L(@"studio sound")};
+    NSMutableArray *what = [NSMutableArray array];
+    for (NSString *key in studio[@"done"]) [what addObject:words[key]];
+    self.studioNote.stringValue = [NSString stringWithFormat:L(@"Recording cleaned: %@"), [what componentsJoinedByString:@", "]];
+}
+
+- (void)playStudio:(NSButton *)b {
+    NSString *path = self.voice.studio[b.identifier];
+    if (path) [[OVPlayer shared] toggle:path];
 }
 
 #pragma mark Audio input
@@ -634,7 +737,7 @@ static NSTimeInterval RecordLimit(void) {
         self.nameField.stringValue = src.lastPathComponent.stringByDeletingPathExtension;
     BOOL kept = [self keepSample:dst fresh:YES];
     [NSFileManager.defaultManager removeItemAtPath:dst error:nil];
-    if (kept) self.status.stringValue = L(@"Sample saved. Check the text and click “Clone voice”.");
+    if (kept) self.status.stringValue = [NSString stringWithFormat:L(@"Sample saved. Check the text and click “%@”."), CloneTitle(self.voice)];
     [self refreshButtons];
 }
 
@@ -736,7 +839,7 @@ static NSTimeInterval RecordLimit(void) {
     __weak typeof(self) w = self;
     [OVMineSheet runForVoice:self.voice window:self.view.window
                   mainSample:^(NSString *path) {
-        if ([w keepSample:path fresh:YES]) w.status.stringValue = L(@"The neutral clip is the voice’s sample now: check its text and click “Clone voice”.");
+        if ([w keepSample:path fresh:YES]) w.status.stringValue = [NSString stringWithFormat:L(@"The neutral clip is the voice’s sample now: check its text and click “%@”."), CloneTitle(w.voice)];
     } finished:^(BOOL saved) {
         if (saved && !w.status.stringValue.length) w.status.stringValue = L(@"The moods are being cloned one after another.");
         [w refreshButtons];
@@ -978,6 +1081,7 @@ static NSString *TenthsTime(NSTimeInterval t) {
     self.waveform.position = 0;
     self.waveform.trimEnabled = YES;
     [self.waveform setTrimStart:start end:end];
+    self.heardStart = start; self.heardEnd = end; self.trimStop = 0;
     self.waveform.accessibilityHelp = L(@"Drag the two handles, or press [ and ] to set the start and the end at the playhead.");
     self.waveform.toolTip = L(@"Drag the handles to choose what stays. [ sets the start and ] the end at the playhead.");
     NSArray *cached = self.peaksCache[key];
@@ -1023,7 +1127,8 @@ static NSString *TenthsTime(NSTimeInterval t) {
     if (!self.trimming) return;
     [self.trimTimer invalidate];
     self.trimTimer = nil;
-    if (self.playingSelection && [[OVPlayer shared].currentPath isEqualToString:self.trimPath]) [[OVPlayer shared] stop];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(playTrimEdge) object:nil];
+    if ((self.playingSelection || self.trimStop > 0) && [[OVPlayer shared].currentPath isEqualToString:self.trimPath]) [[OVPlayer shared] stop];
     self.playingSelection = NO;
     self.trimming = NO;
     self.trimPath = nil;
@@ -1040,6 +1145,20 @@ static NSString *TenthsTime(NSTimeInterval t) {
 
 - (void)cancelTrim:(id)s { [self endTrim]; [self.view.window makeFirstResponder:self.trimButton]; }
 
+/// The edge that was just moved: the second after the start handle, or the last second before the end handle.
+- (void)playTrimEdge {
+    NSTimeInterval start = self.waveform.trimStart, end = self.waveform.trimEnd, from, to;
+    if (!self.trimming || !self.trimPath || (start == self.heardStart && end == self.heardEnd)) return;
+    OVTrimPreview(start != self.heardStart, start, end, &from, &to);
+    self.heardStart = start; self.heardEnd = end;
+    OVPlayer *p = [OVPlayer shared];
+    [p play:self.trimPath];
+    [p seek:from];
+    self.trimStop = to;
+    self.playingSelection = NO;
+    [self refreshTrimPlayButton];
+}
+
 /// Plays only the kept part; the timer stops it at the end handle and follows the playhead.
 - (void)playSelection:(id)s {
     OVPlayer *p = [OVPlayer shared];
@@ -1047,6 +1166,7 @@ static NSString *TenthsTime(NSTimeInterval t) {
     if (self.playingSelection) { [p stop]; self.playingSelection = NO; [self refreshTrimPlayButton]; return; }
     [p play:self.trimPath];
     [p seek:self.waveform.trimStart];
+    self.trimStop = self.waveform.trimEnd;
     self.playingSelection = p.playing;
     [self refreshTrimPlayButton];
 }
@@ -1061,8 +1181,14 @@ static NSString *TenthsTime(NSTimeInterval t) {
     BOOL mine = [p.currentPath isEqualToString:self.trimPath];
     if (mine && p.playing) {
         self.waveform.position = p.currentTime;
-        if (self.playingSelection && p.currentTime >= self.waveform.trimEnd) { [p stop]; self.playingSelection = NO; [self refreshTrimPlayButton]; }
-    } else if (self.playingSelection) {   // finished, or something else took the player
+        NSTimeInterval stop = self.playingSelection ? self.waveform.trimEnd : self.trimStop;
+        if (stop > 0 && p.currentTime >= stop) {
+            [p stop];
+            self.trimStop = 0;
+            self.playingSelection = NO;
+            [self refreshTrimPlayButton];
+        }
+    } else if (self.playingSelection && !mine) {   // finished, or something else took the player; a pause keeps the end of the selection
         self.playingSelection = NO;
         [self refreshTrimPlayButton];
     }
@@ -1087,7 +1213,7 @@ static NSString *TenthsTime(NSTimeInterval t) {
     [self endTrim];
     if ([self keepSample:tmp]) {
         self.status.textColor = OVColor(OVRoleMuted);
-        self.status.stringValue = self.voice.ready ? L(@"Sample trimmed. Re-clone the voice to use it.") : L(@"Sample trimmed.");
+        self.status.stringValue = VoiceCloned(self.voice) ? L(@"Sample trimmed. Re-clone the voice to use it.") : L(@"Sample trimmed.");
     } else if (madeOriginal) {
         [fm removeItemAtPath:[self originalPath] error:nil];   // nothing was changed
     }
@@ -1348,7 +1474,7 @@ static NSString *TenthsTime(NSTimeInterval t) {
                 ? [NSString stringWithFormat:L(@"Cut %.1f s of silence (start %.1f s, end %.1f s, %d pauses shortened)."), removed,
                    [cut[@"lead_removed_s"] doubleValue], [cut[@"tail_removed_s"] doubleValue], [cut[@"pauses_shortened"] intValue]]
                 : (cut ? L(@"No silence to cut.") : @"");
-            NSString *done = w.voice.ready ? L(@"Sample improved. Re-clone the voice to use it.") : L(@"Sample improved.");
+            NSString *done = VoiceCloned(w.voice) ? L(@"Sample improved. Re-clone the voice to use it.") : L(@"Sample improved.");
             w.status.stringValue = what.length ? [NSString stringWithFormat:@"%@ %@", done, what] : done;
         }
         [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
@@ -1425,28 +1551,22 @@ static NSString *TenthsTime(NSTimeInterval t) {
     }
     NSDictionary *spec = [OVSettings modelSpec];
     NSString *audio = [self currentAudio];
-    if (!spec || !audio) return;
+    if (!audio || (!spec && !VoxOnly())) return;
     self.status.textColor = OVColor(OVRoleMuted);
     self.status.stringValue = L(@"Transcribing…");
     NSString *vid = self.voice.identifier;
     __weak typeof(self) w = self;
-    [[OVWorker shared] request:@{@"cmd": @"transcribe", @"model": spec, @"audio": audio, @"asr_path": asr.localPath,
-                                 @"language": [self sampleLanguage]}
+    NSMutableDictionary *req = [@{@"cmd": @"transcribe", @"audio": audio, @"asr_path": asr.localPath,
+                                  @"language": [self sampleLanguage]} mutableCopy];
+    if (spec) req[@"model"] = spec;
+    [[OVWorker shared] request:req
                         status:^(NSString *m) { w.status.stringValue = m; }
                       progress:nil
                           done:^(NSDictionary *data, NSString *error) {
         if (error) { w.status.stringValue = error; return; }
         OVVoice *v = [[OVVoices shared] voiceWithId:vid ?: @""];  // the voice the sample belongs to, even if another one is shown now
         if (!v) return;
-        v.refText = data[@"text"] ?: @"";
-        [w voice:v heardLanguage:data[@"language"]];
-        NSDictionary *readings = data[@"readings"];
-        if (readings) {
-            NSString *lang = [w askUkrainianOrRussian:readings] ?: @"uk";
-            v.refText = readings[lang] ?: v.refText;
-            v.language = lang;
-            v.languageAuto = NO;  // decided by the user now
-        }
+        [w takeTranscript:data voice:v];
         [v save];
         if (![w.voice.identifier isEqualToString:vid]) return;
         w.refText.string = v.refText;
@@ -1454,6 +1574,19 @@ static NSString *TenthsTime(NSTimeInterval t) {
         w.status.stringValue = L(@"Text transcribed — check it and correct it if needed.");
         [w flagWords:data[@"unknown_words"]];
     }];
+}
+
+/// The text and language of a "transcribe" answer go into the voice (not saved here).
+- (void)takeTranscript:(NSDictionary *)data voice:(OVVoice *)v {
+    v.refText = data[@"text"] ?: @"";
+    [self voice:v heardLanguage:data[@"language"]];
+    NSDictionary *readings = data[@"readings"];
+    if (readings) {
+        NSString *lang = [self askUkrainianOrRussian:readings] ?: @"uk";
+        v.refText = readings[lang] ?: v.refText;
+        v.language = lang;
+        v.languageAuto = NO;  // decided by the user now
+    }
 }
 
 /// Words of the sample text that aren't Ukrainian (usually misheard by Whisper): selected in the text and named
@@ -1477,7 +1610,7 @@ static NSString *TenthsTime(NSTimeInterval t) {
 - (void)clone:(id)s {
     NSString *audio = [self currentAudio];
     NSDictionary *spec = [OVSettings modelSpec];
-    if (!audio || !spec) return;
+    if (!audio || (!spec && !VoxOnly())) return;
     NSString *text = [self.refText.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     OVModel *asr = [OVModels shared].asrModel;
     if (!text.length && !asr) {
@@ -1496,6 +1629,7 @@ static NSString *TenthsTime(NSTimeInterval t) {
     [v save];
     NSString *vid = v.identifier;
     NSString *pending = [self hasPending] ? [self pendingPath] : nil;
+    if (!spec) { [self cloneForVox:vid audio:audio text:text pending:pending]; return; }
 
     NSMutableDictionary *req = [@{@"cmd": @"clone", @"model": spec, @"audio": audio,
                                   @"ref_text": text, @"out": v.promptPath,
@@ -1546,22 +1680,7 @@ static NSString *TenthsTime(NSTimeInterval t) {
             [v save];
             [w showSampleLanguage:@"uk" isAuto:NO];
         }
-        NSDictionary *mm = data[@"mismatch"];
-        if (mm) {
-            // the #1 reason for a bad clone: the transcript doesn't match what is actually said
-            NSAlert *a = [NSAlert new];
-            a.messageText = L(@"The text doesn’t match the recording");
-            a.informativeText = [NSString stringWithFormat:L(@"Whisper hears:\n“%@”\n\nA transcript that differs from the audio is the most common cause of a poor clone. Use the recognized text?"), mm[@"heard"]];
-            [a addButtonWithTitle:L(@"Use recognized text and re-clone")];
-            [a addButtonWithTitle:L(@"Keep my text")];
-            if ([a runModal] == NSAlertFirstButtonReturn) {
-                w.refText.string = mm[@"heard"] ?: @"";
-                v.refText = mm[@"heard"];
-                [v save];
-                [w clone:nil];
-                return;
-            }
-        }
+        if ([w reclonedWithHeardText:data[@"mismatch"] voice:v]) return;
         NSArray *odd = data[@"unknown_words"];
         if (odd.count) {
             NSAlert *a = [NSAlert new];
@@ -1573,10 +1692,85 @@ static NSString *TenthsTime(NSTimeInterval t) {
             if ([a runModal] == NSAlertFirstButtonReturn) { [w flagWords:odd]; return; }
         }
         w.status.stringValue = v.accented
-            ? L(@"Done! The sample has a noticeable accent: before its first speech in its own language the voice learns clean pronunciation (about two minutes, once). The voice is selected on the Speech page.")
+            ? L(@"Done! The sample has a noticeable accent; it is removed by itself when you speak. The voice is selected on the Speech page.")
             : L(@"Done! The voice is selected on the Speech page.");
         [w makePreviewFor:v trimmed:trimmed.length > 0];
     }];
+}
+
+/// The #1 reason for a bad clone: the transcript doesn't match what is actually said. YES when the user took the
+/// recognized text and the voice is being cloned again with it.
+- (BOOL)reclonedWithHeardText:(nullable NSDictionary *)mm voice:(OVVoice *)v {
+    if (!mm) return NO;
+    NSAlert *a = [NSAlert new];
+    a.messageText = L(@"The text doesn’t match the recording");
+    a.informativeText = [NSString stringWithFormat:L(@"Whisper hears:\n“%@”\n\nA transcript that differs from the audio is the most common cause of a poor clone. Use the recognized text?"), mm[@"heard"]];
+    [a addButtonWithTitle:L(@"Use recognized text and re-clone")];
+    [a addButtonWithTitle:L(@"Keep my text")];
+    if ([a runModal] != NSAlertFirstButtonReturn) return NO;
+    self.refText.string = mm[@"heard"] ?: @"";
+    v.refText = mm[@"heard"];
+    [v save];
+    [self clone:nil];
+    return YES;
+}
+
+/// Cloning for VoxCPM2 alone: the sample and its text are the voice. The engine (Whisper only) cuts a long sample to
+/// its best seconds, writes its text and checks a typed one against the recording.
+- (void)cloneForVox:(NSString *)vid audio:(NSString *)audio text:(NSString *)text pending:(nullable NSString *)pending {
+    OVModel *asr = [OVModels shared].asrModel;
+    if (!asr) {   // only with a typed text (see clone:), and then nothing can be cut or checked
+        if (OVAudioDuration(audio) > 20) {
+            self.status.stringValue = L(@"The sample is long. Download Whisper on the Models page, or cut it to 20 s with Trim edges.");
+            self.status.textColor = OVColor(OVRoleWarn);   // after the text: a new text goes back to muted
+            return;
+        }
+        if (pending) {
+            NSAlert *a = [NSAlert new];
+            a.messageText = L(@"Does the text match the new recording?");
+            a.informativeText = L(@"Whisper is not downloaded, so the app can’t check it. If this text belongs to the previous sample, correct it first.");
+            [a addButtonWithTitle:L(@"Correct the text")];
+            [a addButtonWithTitle:L(@"The text matches")];
+            if ([a runModal] != NSAlertSecondButtonReturn) { [self.view.window makeFirstResponder:self.refText]; return; }
+        }
+        [self finishVoxClone:vid audio:audio pending:pending data:nil];
+        return;
+    }
+    self.status.textColor = OVColor(OVRoleMuted);
+    self.status.stringValue = L(@"Cloning…");
+    NSString *cut = [[audio stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"reference.trimmed.wav"];
+    __weak typeof(self) w = self;
+    [[OVWorker shared] request:@{@"cmd": @"vox_sample", @"audio": audio, @"out": cut, @"ref_text": text, @"check_text": @YES,
+                                 @"asr_path": asr.localPath, @"language": [self sampleLanguage]}
+                        status:^(NSString *m) { w.status.stringValue = m; }
+                      progress:nil
+                          done:^(NSDictionary *data, NSString *error) {
+        if (error) { w.status.stringValue = error; [[OVVoices shared] reload]; return; }
+        [w finishVoxClone:vid audio:audio pending:pending data:data];
+    }];
+}
+
+- (void)finishVoxClone:(NSString *)vid audio:(NSString *)audio pending:(nullable NSString *)pending data:(nullable NSDictionary *)data {
+    OVVoice *v = [[OVVoices shared] voiceWithId:vid];
+    if (!v) return;
+    OVAdoptSample(v, audio, pending, data[@"trimmed"]);
+    if (data[@"text"]) [self takeTranscript:data voice:v];
+    else if (data[@"language"]) [self voice:v heardLanguage:data[@"language"]];
+    v.seconds = OVAudioDuration(v.referencePath);
+    [v save];
+    [NSUserDefaults.standardUserDefaults setObject:v.identifier forKey:@"voice"];
+    [NSFileManager.defaultManager removeItemAtPath:[v.folder stringByAppendingPathComponent:@"preview.wav"] error:nil];
+    v = [[OVVoices shared] voiceWithId:vid] ?: v;  // saving reloaded the list
+    [self showVoice:v];
+    if ([self reclonedWithHeardText:data[@"mismatch"] voice:v]) return;
+    self.status.stringValue = L(@"Done! The voice is selected on the Speech page.");
+    [self flagWords:data[@"unknown_words"]];
+}
+
+- (void)speak:(id)s {
+    if (!self.voice) return;
+    [NSUserDefaults.standardUserDefaults setObject:self.voice.identifier forKey:@"voice"];
+    OVNavigate(@"synth");
 }
 
 - (void)deleteVoice:(id)s {

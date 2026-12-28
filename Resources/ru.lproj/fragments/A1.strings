@@ -1,0 +1,5 @@
+"Programs made for OpenAI speech work here too: change their base address and use your API key. The answer is the audio itself." = "Программы, сделанные для озвучки OpenAI, работают и здесь: смените им базовый адрес и укажите ваш API-ключ. В ответ приходит сам звук.";
+"\"voice\" is the name of one of your voices. \"response_format\": wav, flac or m4a. Also \"speed\" and, with VoxCPM2, \"instructions\"." = "\"voice\" — имя одного из ваших голосов. \"response_format\": wav, flac или m4a. Ещё \"speed\" и, с VoxCPM2, \"instructions\".";
+"OpenAI clients" = "Клиенты OpenAI";
+"Copy the curl example" = "Скопировать пример curl";
+"Copy the Python example" = "Скопировать пример на Python";

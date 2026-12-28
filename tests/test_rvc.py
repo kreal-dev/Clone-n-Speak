@@ -728,28 +728,25 @@ class SeedVC(Tmp):
         import worker
         captured = {}
 
-        def fake_run(cmd, **kw):
+        def fake_popen(cmd, **kw):
             captured["cmd"], captured["kw"] = list(cmd), kw
-            return subprocess.CompletedProcess(cmd, 1, "", "")
+            raise OSError("stop here")
 
         tgt = self.tmp / "t.wav"
         make_wav(tgt, 1.0, rate=24000)
         spec = {"dir": str(self.tmp), "python": "/py/python"}
         (self.tmp / "seed-vc").mkdir()
         import numpy as np
-        with mock.patch("subprocess.run", fake_run), mock.patch.object(worker, "write_wav", lambda p, a: None), \
+        with mock.patch("subprocess.Popen", fake_popen), mock.patch.object(worker, "write_wav", lambda p, a: None), \
                 mock.patch.object(worker, "load_mono", lambda p: np.zeros(48000, dtype=np.float32)):
-            with self.assertRaises(Exception):
+            with self.assertRaises(OSError):
                 worker.convert_voice(spec, np.zeros(100, dtype=np.float32), str(tgt))
-        old = captured["cmd"]
         ours = seedvc.build_args("S", "T", "O")
-        self.assertEqual(old[0], "/py/python")
-        self.assertEqual(old[1:2], ours[:1])
-        flags_old = {old[i]: old[i + 1] for i in range(2, len(old), 2)}
-        flags_new = {ours[i]: ours[i + 1] for i in range(1, len(ours), 2)}
-        for key in ("--diffusion-steps", "--length-adjust", "--inference-cfg-rate", "--fp16"):
-            self.assertEqual(flags_old[key], flags_new[key], key)
-        self.assertEqual(set(flags_old), set(flags_new))
+        flags = {ours[i]: ours[i + 1] for i in range(1, len(ours), 2)}
+        self.assertEqual(captured["cmd"][0], "/py/python")
+        self.assertEqual(flags["--diffusion-steps"], "50")  # what training asks for (tests.test_accent checks it arrives)
+        for key, value in (("--length-adjust", "length_adjust=1.0"), ("--inference-cfg-rate", "inference_cfg_rate=0.7"), ("--fp16", "fp16=False")):
+            self.assertIn(value, worker._SERVE, key)
         self.assertEqual(captured["kw"]["env"]["PYTORCH_ENABLE_MPS_FALLBACK"], "1")
         self.assertEqual(seedvc.child_env(str(self.tmp), str(self.tmp))["PYTORCH_ENABLE_MPS_FALLBACK"], "1")
         self.assertEqual(seedvc.TARGET_SECONDS, 25)

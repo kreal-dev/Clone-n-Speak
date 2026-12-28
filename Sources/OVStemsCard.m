@@ -12,7 +12,9 @@
 #import "OVEngines.h"
 #import "OVProKit.h"
 #import "OVNetwork.h"
+#import "OVExport.h"
 #import <objc/runtime.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static NSString *const kModelKey = @"OVStemsModel", *const kOutputKey = @"OVStemsOutput", *const kFormatKey = @"OVStemsFormat";
 static const NSTimeInterval kMaxInputSeconds = 60 * 60;
@@ -460,7 +462,9 @@ static const OVNetFeature OVNetNone = (OVNetFeature)-1;   // OVProRun: use the k
         file.lineBreakMode = NSLineBreakByTruncatingMiddle;
         NSButton *reveal = OVSmallPill(OVGhostButton(L(@"Show in Finder"), @"folder", self, @selector(revealRow:)));
         reveal.tag = (NSInteger)paths.count;
-        NSStackView *row = OVHStack(@[play, OVVStack(@[title, file], 2), OVSpacer(), reveal], 12);
+        NSButton *save = OVSmallPill(OVGhostButton(L(@"Save as…"), @"square.and.arrow.down", self, @selector(saveRow:)));
+        save.tag = (NSInteger)paths.count;
+        NSStackView *row = OVHStack(@[play, OVVStack(@[title, file], 2), OVSpacer(), save, reveal], 12);
         row.alignment = NSLayoutAttributeCenterY;
         [self.resultRows addArrangedSubview:row];
         [row.widthAnchor constraintEqualToAnchor:self.resultRows.widthAnchor].active = YES;
@@ -485,12 +489,67 @@ static const OVNetFeature OVNetNone = (OVNetFeature)-1;   // OVProRun: use the k
     [self.resultBar refresh];
 }
 
+- (void)saveRow:(NSButton *)b {
+    if (b.tag < 0 || b.tag >= (NSInteger)self.rowPaths.count) return;
+    __weak typeof(self) w = self;
+    OVSaveAudioAs(self.rowPaths[(NSUInteger)b.tag], ^(NSString *line) {
+        w.runStatus.stringValue = line;
+        w.runStatus.hidden = NO;
+    });
+}
+
 - (void)revealRow:(NSButton *)b {
     if (b.tag < 0 || b.tag >= (NSInteger)self.rowPaths.count) return;
     [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:self.rowPaths[(NSUInteger)b.tag]]]];
 }
 
 @end
+
+void OVSaveAudioAs(NSString *src, void (^status)(NSString *)) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:src]) { status(L(@"The source audio file was not found. Generate or choose the audio again.")); return; }
+    Class exporter = NSClassFromString(@"OVExport");   // the card's test links without it
+    NSString *own = src.pathExtension.length ? src.pathExtension.lowercaseString : @"wav";
+    NSMutableArray<NSString *> *exts = [NSMutableArray arrayWithObject:own];
+    for (NSDictionary *f in [exporter formatsWithoutBlocking])
+        if ([f[@"available"] boolValue] && ![exts containsObject:f[@"ext"]]) [exts addObject:f[@"ext"]];
+    NSMutableArray<UTType *> *types = [NSMutableArray array];
+    for (NSString *e in exts) {
+        UTType *t = [UTType typeWithFilenameExtension:e];
+        if (t) [types addObject:t];
+    }
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    if (types.count) panel.allowedContentTypes = types;   // the first is the file's own format
+    panel.extensionHidden = NO;   // the extension is how another format is picked
+    panel.nameFieldStringValue = src.lastPathComponent;
+    panel.message = [NSString stringWithFormat:L(@"Change the extension to save in another format: %@"), [exts componentsJoinedByString:@", "]];
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+    NSURL *url = panel.URL;
+    NSString *dst = url.path, *want = url.pathExtension.lowercaseString;
+    // saving over the file itself: it is there already, and trashing it first would lose it
+    if ([dst.stringByResolvingSymlinksInPath caseInsensitiveCompare:src.stringByResolvingSymlinksInPath] == NSOrderedSame) {
+        status([NSString stringWithFormat:L(@"Saved: %@"), dst.lastPathComponent]);
+        return;
+    }
+    // the panel already asked about overwriting; OVExport never overwrites ("name 2"), so the confirmed target goes to the Trash first
+    if ([fm fileExistsAtPath:dst]) [fm trashItemAtURL:url resultingItemURL:nil error:nil];
+    BOOL copy = !want.length || [want isEqualToString:own];
+    OVExportFormat fmt = copy ? OVExportWAV : [exporter formatForIdentifier:want];
+    NSInteger quality = [[NSUserDefaults.standardUserDefaults stringForKey:@"exportFormat"] isEqualToString:want]
+        ? [NSUserDefaults.standardUserDefaults integerForKey:@"exportQuality"] : -1;   // the saved quality belongs to the saved format
+    status([NSString stringWithFormat:L(@"Saving as %@…"), (copy ? own : want).uppercaseString]);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        NSString *out = nil;
+        if (copy) out = [NSFileManager.defaultManager copyItemAtPath:src toPath:dst error:&err] ? dst : nil;
+        else out = [exporter exportFile:src to:dst.stringByDeletingPathExtension format:fmt quality:quality error:&err];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!out) { status(err.localizedDescription ?: L(@"unknown error")); return; }
+            status([NSString stringWithFormat:L(@"Saved: %@"), out.lastPathComponent]);
+            [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:out]]];
+        });
+    });
+}
 
 NSView *OVStemsCard(NSWindow *host, NSString *preselectedPath) {
     OVStemsController *c = [OVStemsController new];

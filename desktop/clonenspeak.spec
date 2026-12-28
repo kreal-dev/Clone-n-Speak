@@ -12,11 +12,15 @@ with open(j("Sources", "Info.plist"), "rb") as f:
     VERSION = plistlib.load(f)["CFBundleShortVersionString"]
 
 datas = [(p, "Sources") for p in glob.glob(j("Sources", "*.py"))] + [(j("Sources", "Info.plist"), "Sources")]
+datas += [(j("Sources", "studio-tone.json"), "Sources"), (j("Sources", "voice-models.json"), "Sources")]
+datas += [(p, "Sources/narrators") for p in glob.glob(j("Sources", "narrators", "*"))]
 datas += [(p, "desktop/engine") for p in glob.glob(j("desktop", "engine", "*.py"))]
 datas += [(j("desktop", "app", f), "desktop/app") for f in ("fetch.py",)]
 datas += [(j("desktop", f), "desktop") for f in ("requirements.txt", "requirements-nodeps.txt")]
 datas += [(j("desktop", "ui"), "desktop/ui"), (j("Resources", "themes.json"), "Resources"), (j("Resources", "ru.lproj"), "Resources/ru.lproj"),
-          (j("docs", "examples", "plugin-gain"), "docs/examples/plugin-gain"), (j("LICENSE"), ".")]
+          (j("docs", "examples", "plugin-gain"), "docs/examples/plugin-gain"), (j("LICENSE"), "."), (j("tools", "cns"), "tools")]
+datas += [(p, "docs/examples/included/" + os.path.basename(os.path.dirname(p))) for p in glob.glob(j("docs", "examples", "included", "*", "*.*"))
+          if not p.endswith(".pyc")]
 app = [os.path.splitext(os.path.basename(p))[0] for p in glob.glob(j("desktop", "app", "*.py"))]
 mac = [os.path.splitext(os.path.basename(p))[0] for p in glob.glob(j("Sources", "cns_*.py")) if "realtime" not in p]
 

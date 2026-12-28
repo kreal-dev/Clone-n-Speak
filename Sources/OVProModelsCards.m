@@ -90,6 +90,7 @@ static NSString *NameFromFile(NSString *path) {
     self.searchField.target = self;
     self.searchField.action = @selector(search:);
     self.searchField.accessibilityLabel = L(@"Search voice models");
+    self.searchField.identifier = @"search";   // ⌘F (OVShortcuts)
     self.searchButton = OVPrimaryButton(L(@"Search"), self, @selector(search:));
     NSStackView *searchRow = OVHStack(@[self.searchField, self.searchButton], 8);
     [self.searchField setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -544,6 +545,12 @@ static NSString *YtDlpVersion(void) {
     return nil;
 }
 
+/// The engine's own titles are English; "Stem model <id>" is put together there, so only its words are translated here.
+static NSString *ComponentTitle(OVEngineComponent *c) {
+    NSString *stem = @"Stem model ";
+    return [c.title hasPrefix:stem] ? [NSString stringWithFormat:L(@"Stem model %@"), [c.title substringFromIndex:stem.length]] : L(c.title);
+}
+
 static NSView *StateBadge(OVEngineComponent *c) {
     switch (c.state) {
         case OVEngineReady: return OVBadge(L(@"Ready"), OVRoleOK);
@@ -564,7 +571,7 @@ static NSView *StateBadge(OVEngineComponent *c) {
 - (NSView *)rowFor:(OVEngineComponent *)c {
     OVTableRowView *row = [OVTableRowView new];
     row.translatesAutoresizingMaskIntoConstraints = NO;
-    NSTextField *title = OVLabel(L(c.title), 14, NSFontWeightSemibold, nil);
+    NSTextField *title = OVLabel(ComponentTitle(c), 14, NSFontWeightSemibold, nil);
     title.lineBreakMode = NSLineBreakByTruncatingTail;
     [title setContentCompressionResistancePriority:760 forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSStackView *head = OVHStack(@[title, StateBadge(c)], 8);
@@ -582,11 +589,11 @@ static NSView *StateBadge(OVEngineComponent *c) {
 
     BOOL busy = OVEngines.shared.proJobActive;
     NSMutableArray *buttons = [NSMutableArray array];
-    if (c.state == OVEngineNotInstalled) [buttons addObject:[self action:L(@"Install") sel:@selector(install:) id:c.identifier primary:YES label:L(c.title)]];
-    else if (c.state == OVEnginePartial) [buttons addObject:[self action:L(@"Finish installing") sel:@selector(install:) id:c.identifier primary:YES label:L(c.title)]];
-    else if (c.state == OVEngineBroken) [buttons addObject:[self action:L(@"Repair") sel:@selector(install:) id:c.identifier primary:YES label:L(c.title)]];
+    if (c.state == OVEngineNotInstalled) [buttons addObject:[self action:L(@"Install") sel:@selector(install:) id:c.identifier primary:YES label:ComponentTitle(c)]];
+    else if (c.state == OVEnginePartial) [buttons addObject:[self action:L(@"Finish installing") sel:@selector(install:) id:c.identifier primary:YES label:ComponentTitle(c)]];
+    else if (c.state == OVEngineBroken) [buttons addObject:[self action:L(@"Repair") sel:@selector(install:) id:c.identifier primary:YES label:ComponentTitle(c)]];
     if (c.state != OVEngineNotInstalled && c.state != OVEngineInstalling) {
-        NSButton *rm = [self action:L(@"Remove") sel:@selector(remove:) id:c.identifier primary:NO label:L(c.title)];
+        NSButton *rm = [self action:L(@"Remove") sel:@selector(remove:) id:c.identifier primary:NO label:ComponentTitle(c)];
         rm.enabled = !busy;
         if (busy) rm.toolTip = rm.accessibilityHelp = L(@"A pro job is running — wait for it or stop it in Jobs");
         [buttons addObject:rm];
@@ -676,7 +683,7 @@ static NSView *StateBadge(OVEngineComponent *c) {
     if (!c) return;
     if (OVEngines.shared.proJobActive) { [self say:L(@"A pro job is running — wait for it or stop it in Jobs") tone:OVRoleWarn]; return; }
     NSAlert *a = [NSAlert new];
-    a.messageText = [NSString stringWithFormat:L(@"Remove “%@”?"), L(c.title)];
+    a.messageText = [NSString stringWithFormat:L(@"Remove “%@”?"), ComponentTitle(c)];
     a.informativeText = [NSString stringWithFormat:L(@"Frees %@. You can install it again any time."), OVFormatBytes((long long)c.diskBytes)];
     [a addButtonWithTitle:L(@"Remove")];
     [a addButtonWithTitle:L(@"Cancel")];
@@ -684,7 +691,7 @@ static NSView *StateBadge(OVEngineComponent *c) {
     if ([a runModal] != NSAlertFirstButtonReturn) return;
     __weak typeof(self) w = self;
     [OVEngines.shared uninstall:@[c.identifier] completion:^(BOOL ok, NSString *error) {
-        [w say:ok ? [NSString stringWithFormat:L(@"“%@” was removed."), L(c.title)] : (error ?: L(@"It couldn’t be removed.")) tone:ok ? OVRoleOK : OVRoleErr];
+        [w say:ok ? [NSString stringWithFormat:L(@"“%@” was removed."), ComponentTitle(c)] : (error ?: L(@"It couldn’t be removed.")) tone:ok ? OVRoleOK : OVRoleErr];
         [OVEngines.shared refresh];
     }];
 }

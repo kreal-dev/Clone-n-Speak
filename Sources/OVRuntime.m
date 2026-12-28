@@ -1,4 +1,5 @@
 #import "OVRuntime.h"
+#import "OVNetwork.h"
 #import "OVPaths.h"
 #import "OVLocale.h"
 #import "OVDownloader.h"
@@ -10,8 +11,10 @@ NSNotificationName const OVLogNotification = @"OVLog";
 
 static NSString *const kPythonVersion = @"3.11";
 // Apple-Silicon-native stack: MLX instead of PyTorch (~360 MB instead of ~1.1 GB, a third of the RAM)
-// mlx-audio is held to the 0.5 line: worker.py reaches into its OmniVoice and Whisper modules
-static NSString *const kRequirements[] = {@"mlx-audio>=0.5.7,<0.6", @"num2words", @"scipy"};
+// mlx-audio is held to the 0.6 line: worker.py reaches into its OmniVoice and Whisper modules. OmniVoice and VoxCPM2 sound the same,
+// sample for sample, on 0.5.9 and 0.6.13; ZONOS3 needs 0.6.13
+static NSString *const kMLXAudio = @"0.6.13";
+static NSString *const kRequirements[] = {@"mlx-audio>=0.6.13,<0.7", @"num2words", @"scipy"};
 // Installed with --no-deps: the Ukrainian stress dictionary lists Stanza (PyTorch) as a dependency but runs
 // without it in dictionary mode; marisa-trie is what it really needs.
 static NSString *const kExtras[] = {@"ukrainian-word-stress>=2.1", @"marisa-trie"};
@@ -65,6 +68,7 @@ NSTask *OVRunTask(NSString *path, NSArray<NSString *> *args, NSDictionary *env,
 }
 
 @interface OVRuntime ()
+@property BOOL updateTried;
 @property (readwrite) OVRuntimeState state;
 @property (readwrite, nullable) NSString *pythonPath, *sourceName;
 @property (readwrite, nullable) NSDictionary *info;
@@ -183,6 +187,12 @@ NSTask *OVRunTask(NSString *path, NSArray<NSString *> *args, NSDictionary *env,
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self.candidates = cands;
+            NSString *has = foundInfo[@"mlx_audio"];
+            if (found && [found isEqualToString:[OVPaths ownPython]] && has && [has compare:kMLXAudio options:NSNumericSearch] == NSOrderedAscending
+                && !self.updateTried && [OVNetwork decisionFor:OVNetModelDownload] != OVNetBlockedOffline && [self findUV]) {
+                [self updatePackages];
+                return;
+            }
             if (found) {
                 self.pythonPath = found;
                 self.info = foundInfo;
@@ -201,6 +211,21 @@ NSTask *OVRunTask(NSString *path, NSArray<NSString *> *args, NSDictionary *env,
             self.stepTitle = @"";
             [self changed];
         });
+    });
+}
+
+/// An engine installed by an earlier version of the app: its packages are brought up to date once per launch. If that fails (no
+/// network), the engine works as it did; only the newest models ask for more.
+- (void)updatePackages {
+    self.updateTried = YES;
+    self.stepTitle = L(@"Updating the engine…");
+    [self changed];
+    NSMutableArray *args = [@[@"pip", @"install", @"--python", [OVPaths ownPython]] mutableCopy];
+    for (size_t i = 0; i < sizeof(kRequirements) / sizeof(kRequirements[0]); i++) [args addObject:kRequirements[i]];
+    __weak typeof(self) w = self;
+    OVRunTask([self findUV], args, [self uvEnv], ^(NSString *l) { [w log:l]; }, ^(int st) {
+        w.state = OVRuntimeUnknown;
+        [w detect];
     });
 }
 

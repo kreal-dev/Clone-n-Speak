@@ -1,0 +1,11 @@
+"Move Clone'n'Speak to Applications first: the command would stop working." = "Сначала переместите Clone'n'Speak в «Программы», иначе команда перестанет работать.";
+"The command is missing from the app. Reinstall Clone'n'Speak." = "Команды нет в приложении. Переустановите Clone'n'Speak.";
+"%@ already exists and is not from Clone'n'Speak. It was left as it is." = "%@ уже существует и создан не Clone'n'Speak. Он оставлен как есть.";
+"The command could not be installed: %@" = "Не удалось установить команду: %@";
+"Speak from Terminal, Shortcuts and scripts with the cns command. It asks for your API key, or reads it from CNS_KEY." = "Озвучивайте из Терминала, «Команд» и скриптов командой cns. Она спросит API-ключ или прочитает его из CNS_KEY.";
+"Install the cns command" = "Установить команду cns";
+"Line for your shell file" = "Строка для файла оболочки";
+"Copy the PATH line" = "Скопировать строку PATH";
+"Command line" = "Командная строка";
+"Installed: %@" = "Установлено: %@";
+"If Terminal does not find cns, add this line to %@ and open a new window:" = "Если Терминал не находит cns, добавьте эту строку в %@ и откройте новое окно:";

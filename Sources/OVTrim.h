@@ -15,6 +15,8 @@ extern const NSTimeInterval OVTrimDefaultFade;
 NSTimeInterval OVClampTrimStart(NSTimeInterval start, NSTimeInterval end, NSTimeInterval duration, NSTimeInterval minKeep);
 /// New end: start + minKeep … duration. A NaN end becomes the duration.
 NSTimeInterval OVClampTrimEnd(NSTimeInterval start, NSTimeInterval end, NSTimeInterval duration, NSTimeInterval minKeep);
+/// What is heard when a handle has moved: the second after the start, or the last second before the end.
+void OVTrimPreview(BOOL startMoved, NSTimeInterval start, NSTimeInterval end, NSTimeInterval *from, NSTimeInterval *to);
 
 /// Keeps [start, end] of `src` (any file AVAudioFile reads) and writes it to `dst` as 16-bit PCM WAV (24-bit when the
 /// source has 24), with the source's sample rate and channel count and a `fade` (seconds) in and out. Atomic: written to

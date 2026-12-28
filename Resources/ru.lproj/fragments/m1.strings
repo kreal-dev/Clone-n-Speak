@@ -1,0 +1,4 @@
+/* M1: the mood sample button says what it does while it plays */
+"Stop: %@" = "Стоп: %@";
+"Stem model %@" = "Модель разделения %@";
+"Edge text-to-speech" = "Озвучка Edge (онлайн)";

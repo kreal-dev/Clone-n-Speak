@@ -1,0 +1,5 @@
+"File loudness" = "Громкость файла";
+"As is" = "Как есть";
+"Videos and podcasts (−16 LUFS)" = "Ролики и подкасты (−16 LUFS)";
+"Broadcast (−23 LUFS)" = "Вещание (−23 LUFS)";
+"Brings every finished file to the same loudness, with peaks under −1 dB. As is leaves the sound untouched." = "Приводит каждый готовый файл к одной громкости, пики ниже −1 дБ. «Как есть» не меняет звук.";

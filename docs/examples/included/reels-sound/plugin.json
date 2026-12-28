@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "id": "reels-sound",
+  "name": "Ready for Reels",
+  "version": "1.0",
+  "author": "Clone'n'Speak",
+  "description": "Trims the silence at both ends and sets the loudness Reels and Shorts expect. One mono WAV at 48 kHz.",
+  "entry": "main.py",
+  "timeout_s": 600,
+  "actions": [
+    {"id": "reels", "label": "Ready for Reels", "inputs": [
+      {"name": "audio", "type": "audio", "label": "Recording (WAV)"}
+    ]}
+  ]
+}

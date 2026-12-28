@@ -1,4 +1,5 @@
 #import "OVPages.h"
+#import "OVPauseTag.h"
 #import "OVDesign.h"
 #import "OVTrainSheet.h"
 #import "OVRuntime.h"
@@ -13,8 +14,14 @@
 #import "OVPresets.h"
 #import "OVEffectsView.h"
 #import "OVPlayerBar.h"
+#import "OVDragOut.h"
 #import "OVBatchSheet.h"
 #import "OVEdgeTTS.h"
+#import "OVVox.h"
+#import "OVNativeAccent.h"
+#import "OVNetwork.h"
+#import "OVSubtitles.h"
+#import "OVVoiceCatalog.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static NSString *const kAutoVoice = @"__auto__";
@@ -57,7 +64,8 @@ static NSString *MoodSymbol(NSString *moodId) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         symbols = @{@"neutral": @"face.dashed", @"calm": @"leaf", @"cheerful": @"sun.max", @"energetic": @"bolt",
-                    @"serious": @"eyeglasses", @"warm": @"heart", @"sad": @"cloud.rain", @"storyteller": @"book"};
+                    @"serious": @"eyeglasses", @"warm": @"heart", @"sad": @"cloud.rain", @"storyteller": @"book",
+                    @"angry": @"flame", @"scared": @"exclamationmark.triangle", @"sarcastic": @"theatermasks"};
     });
     return symbols[moodId] ?: @"circle";
 }
@@ -73,6 +81,30 @@ static void Squeezable(NSView *v) {
 }
 
 /// A muted status line that takes no room while it is empty.
+static BOOL MoreSelected(void) { return [[NSUserDefaults.standardUserDefaults stringForKey:@"speechEngine"] isEqualToString:@"more"]; }
+
+/// A model of "What should speak it?": name and size, what it is good at, its emotions.
+static NSAttributedString *ModelMenuTitle(NSDictionary *entry, BOOL downloaded) {
+    NSMutableString *head = [NSMutableString stringWithFormat:@"%@ · %@", entry[@"title"], OVFormatBytes((long long)([entry[@"mac"][@"gb"] doubleValue] * 1e9))];
+    if (downloaded) [head appendFormat:@" · %@", L(@"downloaded")];
+    NSString *emotion = [entry[@"emotion"] length] ? [NSString stringWithFormat:L(@"Emotions: %@"), L(entry[@"emotion"])] : L(@"No emotion control");
+    NSMutableString *body = [NSMutableString string];
+    for (NSString *text in @[L(entry[@"strong"]), emotion]) {   // a menu does not wrap by itself
+        NSUInteger line = 0;
+        [body appendString:@"\n"];
+        for (NSString *word in [text componentsSeparatedByString:@" "]) {
+            if (line && line + word.length > 64) { [body appendString:@"\n"]; line = 0; }
+            else if (line) [body appendString:@" "];
+            [body appendString:word];
+            line += word.length + 1;
+        }
+    }
+    NSMutableAttributedString *a = [[NSMutableAttributedString alloc] initWithString:head attributes:@{NSFontAttributeName: [NSFont menuFontOfSize:13]}];
+    [a appendAttributedString:[[NSAttributedString alloc] initWithString:body attributes:
+        @{NSFontAttributeName: [NSFont menuFontOfSize:11], NSForegroundColorAttributeName: NSColor.secondaryLabelColor}]];
+    return a;
+}
+
 @interface OVStatusLabel : NSTextField
 @end
 @implementation OVStatusLabel
@@ -80,14 +112,14 @@ static void Squeezable(NSView *v) {
 @end
 
 /// A modal one-line text question. nil when cancelled or empty.
-static NSString *AskName(NSString *title, NSString *button, NSString *initial) {
+static NSString *AskName(NSString *title, NSString *button, NSString *initial, NSString *label) {
     NSAlert *a = [NSAlert new];
     a.messageText = title;
     [a addButtonWithTitle:button];
     [a addButtonWithTitle:L(@"Cancel")];
-    NSTextField *f = OVField(L(@"Name"));
+    NSTextField *f = OVField(label);
     f.stringValue = initial ?: @"";
-    f.accessibilityLabel = L(@"Name");
+    f.accessibilityLabel = label;
     f.frame = NSMakeRect(0, 0, 300, 34);
     a.accessoryView = f;
     a.window.initialFirstResponder = f;
@@ -127,7 +159,7 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
 #pragma mark - History cell
 
 @interface OVHistoryCell : NSTableCellView
-@property NSButton *play, *improve, *reveal, *trash;
+@property NSButton *play, *improve, *subtitles, *more, *reveal, *trash;
 @property NSTextField *text, *meta;
 @property NSStackView *metaRow;
 @property NSView *badge, *formatBadge;
@@ -148,11 +180,13 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
         self.improve = OVIconButton(@"sparkles", L(@"Re-speak with auto-improve"), t, @selector(improveRow:));
         self.reveal = OVIconButton(@"folder", L(@"Show in Finder"), t, @selector(revealRow:));
         self.trash = OVIconButton(@"trash", L(@"Delete"), t, @selector(deleteRow:));
-        for (NSButton *b in @[self.improve, self.reveal, self.trash]) b.accessibilityLabel = b.toolTip;
+        self.subtitles = OVIconButton(@"captions.bubble", L(@"Subtitles with the time of every word"), t, @selector(subtitlesRow:));
+        self.more = OVIconButton(@"ellipsis.circle", L(@"More"), t, @selector(moreRow:));
+        for (NSButton *b in @[self.improve, self.subtitles, self.more, self.reveal, self.trash]) b.accessibilityLabel = b.toolTip;
         self.metaRow = OVHStack(@[self.meta, OVSpacer()], 8);
         NSStackView *texts = OVFillStack(@[self.text, self.metaRow], 3);
         ShrinkOnly(texts);
-        NSStackView *row = OVHStack(@[self.play, texts, self.improve, self.reveal, self.trash], 10);
+        NSStackView *row = OVHStack(@[self.play, texts, self.improve, self.subtitles, self.more, self.reveal, self.trash], 10);
         [self addSubview:row];
         OVPin(row, self, NSEdgeInsetsMake(8, 12, 8, 12));
     }
@@ -183,12 +217,17 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
 @interface OVSynthPage () <NSTableViewDataSource, NSTableViewDelegate, NSTextViewDelegate>
 @property OVAvatar *avatar;
 @property OVPopup *voicePopup, *langPopup, *loraPopup;
-@property NSButton *sampleButton, *tuneButton, *adaptCheck, *pronButton;
+@property NSButton *sampleButton, *tuneButton, *adaptCheck, *pronButton, *accentDownload;
 @property OVSegmented *quality, *moodPicker;
 @property NSTextField *counter, *status, *banner, *voiceHint, *detectedHint, *memoryLabel, *pronLabel, *pronDetail, *moodName;
 @property NSView *pronRow, *designRow, *voiceHeader;
 @property NSArray<OVSliderRow *> *styleSliders;
 @property OVSliderRow *speedRow;
+@property OVSliderRow *moreSpeed, *moreEmotion;   // the controls of engine "more"
+@property NSView *moreControls;
+@property NSView *modelRow;                       // "Text in Russian. What should speak it?"
+@property NSTextField *modelText;
+@property NSButton *modelButton;
 @property OVSwitch *improveSwitch;
 @property NSTextField *improveHint;
 @property OVTextEditor *editor;
@@ -198,19 +237,24 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
 @property NSLayoutConstraint *tableHeight;
 @property NSView *bannerCard, *playerBar, *emptyHistory, *omniBlock, *improveBox;
 @property OVEdgeTTS *edge;
+@property OVVoxPanel *vox;             // the settings of the second engine
+@property NSView *moodBlock;
+@property NSTextField *engineHint;
+@property (copy) NSString *shownEngine;
+@property BOOL heardLive;               // the take was played while it was being spoken: the file is not played again
 @property NSTextField *historyTitle, *playerTitle;
 @property OVPlayerBar *abBar;
-@property OVPopup *presetPopup, *formatPopup;
+@property OVPopup *presetPopup, *formatPopup, *loudnessPopup;
 @property (strong) OVJob *job;   // the running or queued synth job of this page (nil when none)
 @property BOOL exporting;   // a copy in the chosen format is being written: no new synth until it is done
 @property NSMenuItem *presetRename, *presetDelete;
-@property NSButton *saveAsButton, *batchButton;
+@property NSButton *saveAsButton, *keepVoiceButton, *batchButton;
 @property OVEffectsView *effects;
 @property (copy) NSString *presetId, *lastResultPath;
 @property NSPopover *tunePopover;
 @property NSTimer *timer;
 @property CFAbsoluteTime started;
-@property BOOL lastAdaptAccent;
+@property (copy) NSString *lastHow;
 @end
 
 @implementation OVSynthPage
@@ -252,7 +296,9 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     stress.toolTip = L(@"Mark the stress on the selected vowel (or the one before the cursor): виши́вка. Press again to remove it. Shortcut ⌘'. The mark steers Auto-improve: of the takes of that phrase, the one that stresses this syllable wins. It is not sent to the model — marks make Ukrainian sound Russian.");
     NSButton *sounds = OVButtonHeight(OVGhostButton(L(@"Sound"), @"face.smiling", self, @selector(showSounds:)), 28);
     sounds.toolTip = L(@"Insert a sound: laughter, sigh, surprise…");
-    NSStackView *tools = OVHStack(@[stress, sounds, OVSpacer(), self.counter], 8);
+    NSButton *pause = OVButtonHeight(OVGhostButton(L(@"Pause"), @"pause.circle", self, @selector(showPauses:)), 28);
+    pause.toolTip = L(@"Insert a silence: [pause 1.5] is one and a half seconds, from 0.1 to 10.");
+    NSStackView *tools = OVHStack(@[stress, sounds, pause, OVSpacer(), self.counter], 8);
 
     // ── voice (top of the page)
     self.avatar = [OVAvatar avatarWithSize:44];
@@ -264,10 +310,13 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     Squeezable(self.voicePopup);
     [self.voicePopup.widthAnchor constraintGreaterThanOrEqualToConstant:260].active = YES;
     [self.voicePopup.widthAnchor constraintLessThanOrEqualToConstant:440].active = YES;
-    self.voiceHint = OVLabel(@"", 13, NSFontWeightRegular, OVColor(OVRoleMuted));
-    self.voiceHint.lineBreakMode = NSLineBreakByTruncatingTail;
-    ShrinkOnly(self.voiceHint);
-    NSStackView *voiceTexts = OVVStack(@[OVLabel(L(@"Voice"), 12, NSFontWeightMedium, OVColor(OVRoleMuted)), self.voicePopup, self.voiceHint], 4);
+    self.voiceHint = OVWrapLabel(@"", 13, OVColor(OVRoleMuted));
+    self.accentDownload = OVButtonHeight(OVGhostButton(L(@"Download (2.7 GB)"), @"arrow.down.circle", self, @selector(downloadAccent:)), 28);
+    self.accentDownload.hidden = YES;
+    self.adaptCheck = OVCheckbox(L(@"Remove accent"), @"adaptAccent");
+    self.adaptCheck.toolTip = L(@"On: a native speaker reads the text and your voice is put on the reading. Off: your voice speaks the text itself, closer to you, with your accent.");
+    self.adaptCheck.hidden = YES;
+    NSStackView *voiceTexts = OVVStack(@[OVLabel(L(@"Voice"), 12, NSFontWeightMedium, OVColor(OVRoleMuted)), self.voicePopup, self.voiceHint, self.adaptCheck, self.accentDownload], 4);
     voiceTexts.alignment = NSLayoutAttributeLeading;
     [voiceTexts setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
 
@@ -294,7 +343,7 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     self.pronLabel = OVLabel(@"", 14, NSFontWeightSemibold, nil);
     self.pronDetail = OVLabel(@"", 13, NSFontWeightRegular, OVColor(OVRoleMuted));
     self.pronButton = OVButtonHeight(OVGhostButton(L(@"Train…"), nil, self, @selector(showTraining:)), 28);
-    self.pronButton.toolTip = L(@"Teach the voice clean pronunciation in this language, round by round, with the numbers of every round");
+    self.pronButton.toolTip = L(@"Speech already works by itself. Train only if you want to improve it.");
     NSStackView *pronTexts = OVVStack(@[self.pronLabel, self.pronDetail], 1);
     ShrinkOnly(pronTexts);
     [pronTexts setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];   // beats the spacer
@@ -308,6 +357,7 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     NSArray<NSDictionary *> *moods = [OVSettings moods];
     NSMutableArray *moodItems = [NSMutableArray array];
     for (NSDictionary *m in moods) [moodItems addObject:@[@"", MoodSymbol(m[@"id"]), m[@"title"]]];
+    [moodItems addObject:@[@"", @"text.bubble", L(@"In your own words…")]];
     self.moodPicker = [OVSegmented segmentedWithItems:moodItems];
     self.moodPicker.target = self;
     self.moodPicker.action = @selector(moodPicked:);
@@ -315,6 +365,7 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     NSStackView *moodControl = OVHStack(@[self.moodPicker, self.moodName, OVSpacer()], 12);
     moodControl.toolTip = L(@"A preset of the controls below. OmniVoice has no emotion switch: a cloned voice takes its feeling from the sample, so record the sample in the mood you need — the presets shape what can be shaped afterwards.");
     NSView *moodBlock = OVFieldBlock(L(@"Mood"), nil, moodControl);
+    self.moodBlock = moodBlock;
 
     self.quality = [OVSegmented segmentedWithItems:@[@[L(@"Fast"), @""], @[L(@"Standard"), @""], @[L(@"Maximum"), @""]]];
     self.quality.target = self;
@@ -341,7 +392,7 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
             [r refresh];
             return r;
         };
-    self.speedRow = slider(L(@"Speed"), L(@"1.0 is the natural pace as judged by the model."), @"speed", 0.7, 1.4, 0.05,
+    self.speedRow = slider(L(@"Speed"), L(@"1.0 is the natural pace as judged by the model."), @"speed", 0.5, 2.0, 0.05,
                            ^(double v) { return [NSString stringWithFormat:@"%.2f×", v]; }, retime);
     // the slider lines up with the Quality control: it sits below the height of a field label
     NSStackView *speedColumn = OVVStack(@[self.speedRow], 0);
@@ -351,12 +402,12 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
 
     OVSliderRow *intonation = slider(L(@"Intonation"), L(@"Flat ↔ lively: narrows or widens the pitch melody of the voice."), @"styleIntonation", -1, 1, 0.05, percent, custom);
     OVSliderRow *energy = slider(L(@"Energy"), L(@"Relaxed ↔ energetic: pace, pauses, melody, presence and dynamics together."), @"styleEnergy", -1, 1, 0.05, percent, custom);
-    OVSliderRow *pitch = slider(L(@"Pitch"), L(@"Deeper ↔ higher voice, in semitones. The timbre moves with it: lower is bigger and darker, higher is lighter."), @"stylePitch", -4, 4, 0.5,
+    OVSliderRow *pitch = slider(L(@"Pitch"), L(@"Deeper ↔ higher voice, in semitones. The timbre moves with it: lower is bigger and darker, higher is lighter."), @"stylePitch", -6, 6, 0.5,
                                 ^(double v) { return fabs(v) < 0.05 ? @"0" : [NSString stringWithFormat:L(@"%+.1f st"), v]; }, custom);
     OVSliderRow *tone = slider(L(@"Tone"), L(@"Warm ↔ bright: more body or more clarity in the timbre."), @"styleTone", -1, 1, 0.05, percent, custom);
-    OVSliderRow *pauses = slider(L(@"Pauses"), L(@"Pauses between sentences and paragraphs."), @"stylePauses", 0.5, 2.5, 0.1,
-                                 ^(double v) { return [NSString stringWithFormat:@"%.1f×", v]; }, custom);
-    OVSliderRow *volume = slider(L(@"Volume"), L(@"Loudness of the finished recording."), @"styleVolume", -6, 6, 1,
+    OVSliderRow *pauses = slider(L(@"Pauses"), L(@"Pauses between sentences and paragraphs."), @"stylePauses", 0.3, 3.0, 0.05,
+                                 ^(double v) { return [NSString stringWithFormat:@"%.2f×", v]; }, custom);
+    OVSliderRow *volume = slider(L(@"Volume"), L(@"Loudness of the finished recording."), @"styleVolume", -12, 12, 1,
                                  ^(double v) { return fabs(v) < 0.5 ? @"0" : [NSString stringWithFormat:L(@"%+.0f dB"), v]; }, nil);
     self.styleSliders = @[self.speedRow, intonation, energy, pitch, tone, pauses, volume];
     NSView *sliderColumns = OVColumns(@[OVFillStack(@[intonation, energy, pitch], 14), OVFillStack(@[tone, pauses, volume], 14)], 24);
@@ -420,9 +471,17 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     if (savedChain) self.effects.chain = savedChain;
     self.effects.onChange = ^{ [NSUserDefaults.standardUserDefaults setObject:w.effects.chain forKey:@"effectsChain"]; };
 
-    // the engine choice: OmniVoice (the controls below) or Edge TTS (OVEdgeTTS replaces them)
+    // the engine choice: OmniVoice (the controls below), VoxCPM2 (its own words on top of them) or Edge TTS (replaces them)
     self.edge = [OVEdgeTTS new];
-    self.omniBlock = OVFillStack(@[moodBlock, styleContent, qualitySpeed, self.pronRow, self.effects], 18);
+    self.vox = [OVVoxPanel new];
+    self.vox.onChange = ^{ [w refreshVoiceHint]; };
+    self.vox.onCreate = ^{ [w createVoices]; };
+    self.vox.onPlay = ^(NSString *path) { [[OVPlayer shared] toggle:path]; };
+    self.vox.onSave = ^(NSDictionary *card) {
+        [w keepSound:card[@"audio"] text:card[@"text"] language:card[@"language"] design:card[@"description"] took:YES];
+    };
+    self.engineHint = OVWrapLabel(@"", 13, OVColor(OVRoleMuted));
+    self.omniBlock = OVFillStack(@[moodBlock, styleContent, qualitySpeed, self.pronRow], 18);
 
     // ── 3 · Result
     self.improveSwitch = [OVSwitch new];
@@ -447,6 +506,7 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     [self.synthButton.widthAnchor constraintGreaterThanOrEqualToConstant:118].active = YES;
     self.stopButton = OVGhostButton(L(@"Stop"), nil, self, @selector(stop:));
     self.stopButton.hidden = YES;
+    self.stopButton.toolTip = @"⌘.";
     self.batchButton = OVButtonHeight(OVGhostButton(@"", @"list.bullet.rectangle", self, @selector(showBatch:)), 36);   // icon only: Speak keeps the room
     self.batchButton.accessibilityLabel = L(@"Batch…");
     self.batchButton.toolTip = [NSString stringWithFormat:@"%@ — %@", L(@"Batch…"), L(@"Speak many texts from a file or a list, with one voice and preset")];
@@ -472,9 +532,24 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     ShrinkOnly(self.playerTitle);
     self.abBar = [OVPlayerBar new];
     self.saveAsButton = OVButtonHeight(OVGhostButton(L(@"Save as…"), @"square.and.arrow.down", self, @selector(saveAs:)), 28);
-    self.saveAsButton.toolTip = L(@"Save the last recording in this format wherever you like. New recordings are also saved next to the WAV in this format.");
-    NSStackView *playerHead = OVHStack(@[self.playerTitle, OVSpacer(), self.saveAsButton], 10);
-    self.playerBar = OVFillStack(@[playerHead, self.abBar], 6);
+    self.saveAsButton.toolTip = [L(@"Save the last recording in this format wherever you like. New recordings are also saved next to the WAV in this format.") stringByAppendingString:@" ⌘S"];
+    // a voice VoxCPM2 invented exists only in this take: keeping it is one click away
+    self.keepVoiceButton = OVButtonHeight(OVGhostButton(L(@"Save as voice…"), @"person.crop.circle.badge.plus", self, @selector(keepShownVoice:)), 28);
+    self.keepVoiceButton.toolTip = L(@"VoxCPM2 made this voice from your description. Save it, and it will speak any text.");
+    self.keepVoiceButton.hidden = YES;
+    NSStackView *playerHead = OVHStack(@[self.playerTitle, OVSpacer(), self.keepVoiceButton, self.saveAsButton], 10);
+    // the take under Speak can be dragged out by its title or the player's line
+    OVDragOutView *dragOut = [OVDragOutView new];
+    NSView *playerRows = OVFillStack(@[playerHead, self.abBar], 6);
+    [dragOut addSubview:playerRows];
+    playerRows.translatesAutoresizingMaskIntoConstraints = dragOut.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [playerRows.leadingAnchor constraintEqualToAnchor:dragOut.leadingAnchor], [playerRows.trailingAnchor constraintEqualToAnchor:dragOut.trailingAnchor],
+        [playerRows.topAnchor constraintEqualToAnchor:dragOut.topAnchor], [playerRows.bottomAnchor constraintEqualToAnchor:dragOut.bottomAnchor]]];
+    __weak OVSynthPage *me = self;
+    dragOut.item = ^OVDragOut *{ return [me dragOfShownTake]; };
+    self.playerTitle.toolTip = L(@"Drag to Finder or another app");
+    self.playerBar = dragOut;
     self.playerBar.hidden = YES;
 
     // the file format of new recordings, and a copy to any place
@@ -483,21 +558,49 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     self.formatPopup.action = @selector(formatPicked:);
     self.formatPopup.accessibilityLabel = L(@"File format");
     FillFormatPopup(self.formatPopup, [OVSettings exportFormatId]);
-    NSStackView *exportRow = OVHStack(@[OVLabel(L(@"Format"), 13, NSFontWeightRegular, OVColor(OVRoleMuted)), self.formatPopup, OVSpacer()], 10);
+    self.loudnessPopup = [OVPopup popup];
+    self.loudnessPopup.target = self;
+    self.loudnessPopup.action = @selector(loudnessPicked:);
+    self.loudnessPopup.accessibilityLabel = L(@"File loudness");
+    for (NSArray *it in @[@[L(@"As is"), @0], @[L(@"Videos and podcasts (−16 LUFS)"), @-16], @[L(@"Broadcast (−23 LUFS)"), @-23]]) {
+        [self.loudnessPopup addItemWithTitle:it[0]];
+        self.loudnessPopup.lastItem.representedObject = it[1];
+    }
+    [self.loudnessPopup selectItemAtIndex:MAX(0, [self.loudnessPopup indexOfItemWithRepresentedObject:@([OVSettings fileLoudness])])];
+    self.loudnessPopup.toolTip = L(@"Brings every finished file to the same loudness, with peaks under −1 dB. As is leaves the sound untouched.");
+    NSStackView *exportRow = OVHStack(@[OVLabel(L(@"Format"), 13, NSFontWeightRegular, OVColor(OVRoleMuted)), self.formatPopup,
+                                        OVLabel(L(@"File loudness"), 13, NSFontWeightRegular, OVColor(OVRoleMuted)), self.loudnessPopup, OVSpacer()], 10);
 
     self.memoryLabel = OVLabel(@"", 12, NSFontWeightMedium, OVColor(OVRoleMuted));
     self.memoryLabel.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
     self.memoryLabel.toolTip = L(@"Memory used by the speech engine and memory still free on this Mac");
     [self.memoryLabel setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSStackView *memoryRow = OVHStack(@[OVSpacer(), OVSymbol(@"memorychip", 12, OVColor(OVRoleMuted)), self.memoryLabel], 6);
+    // engine "more": speed, and how strong the emotion is for the models that have it
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"moreEmotion": @0.5}];
+    self.moreSpeed = [OVSliderRow rowWithTitle:L(@"Speed") hint:nil key:@"speed" min:0.5 max:2.0 format:@"%.2f×" integer:NO];
+    self.moreEmotion = [OVSliderRow rowWithTitle:L(@"Emotion") hint:nil key:@"moreEmotion" min:0 max:1 format:@"%.2f" integer:NO];
+    for (OVSliderRow *r in @[self.moreSpeed, self.moreEmotion]) { r.compact = YES; r.step = 0.05; [r refresh]; }
+    self.moreEmotion.toolTip = L(@"How strongly the feeling is played: calm on the left, dramatic on the right.");
+    self.moreControls = OVFillStack(@[self.moreSpeed, self.moreEmotion], 12);
+    self.moreControls.hidden = YES;
+
     // ── the main card: text, Speak, result
     NSBox *rule = [NSBox new];
     rule.boxType = NSBoxSeparator;
-    NSView *mainCard = OVCard(OVFillStack(@[textArea, tools, rule, actionRow, self.progress, self.status, self.playerBar], 12), 20);
+    self.modelText = OVWrapLabel(@"", 13, OVColor(OVRoleWarn));
+    [self.modelText setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [self.modelText setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    __weak typeof(self) weakPage = self;
+    self.modelButton = OVMenuButton(OVSmallPill(OVGhostButton(L(@"Choose a model"), nil, nil, nil)), [NSMenu new], ^(NSMenu *menu) { [weakPage fillModelMenu:menu]; });
+    [self.modelButton setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.modelRow = OVHStack(@[self.modelText, self.modelButton], 10);
+    self.modelRow.hidden = YES;
+    NSView *mainCard = OVCard(OVFillStack(@[textArea, self.modelRow, tools, rule, actionRow, self.progress, self.status, self.playerBar], 12), 20);
 
     // ── settings: everything that shapes the take, below the work
     NSView *settingsCard = OVStepCard(0, @"slider.horizontal.3", L(@"Settings"), nil,
-        OVFillStack(@[self.edge.engineBlock, self.edge.view, self.omniBlock, exportRow, memoryRow], 18));
+        OVFillStack(@[self.edge.engineBlock, self.engineHint, self.edge.view, self.vox.view, self.moreControls, self.omniBlock, self.effects, exportRow, memoryRow], 18));
 
     // ── recent takes
     NSButton *openFolder = OVButtonHeight(OVGhostButton(L(@"Open folder"), @"folder", self, @selector(openOutputs:)), 28);
@@ -514,6 +617,7 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     self.table.backgroundColor = NSColor.clearColor;
     self.table.dataSource = self;
     self.table.delegate = self;
+    [self.table setDraggingSourceOperationMask:NSDragOperationCopy forLocal:NO];
     self.table.doubleAction = @selector(playRow:);
     self.table.target = self;
     self.table.accessibilityLabel = L(@"Recent takes");
@@ -534,6 +638,7 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     self.view = OVPageScroll(@[voiceHeader, self.bannerCard, mainCard, settingsCard, takesBlock]);
 
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserver:self selector:@selector(openText:) name:OVOpenTextNotification object:nil];
     [nc addObserver:self selector:@selector(reloadVoices) name:OVVoicesDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(reloadHistory) name:OVHistoryDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(playerChanged) name:OVPlayerDidChangeNotification object:nil];
@@ -546,12 +651,13 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     [nc addObserver:self selector:@selector(syncControls) name:NSUserDefaultsDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(themeChanged) name:OVThemeDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(reloadPresets) name:OVPresetsDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(refreshVoiceHint) name:OVNativeAccentDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(refreshVoiceHint) name:OVNetworkModeDidChangeNotification object:nil];
 
     self.edge.onChange = ^{ [w edgeChanged]; };
     self.edge.onFinished = ^(NSString *path) { [w edgeFinished:path]; };
     [self buildTunePopover];
     [self reloadPresets];
-    self.lastAdaptAccent = [OVSettings adaptAccent];
     [self reloadVoices];
     [self reloadLoRAs];
     [self reloadHistory];
@@ -562,6 +668,7 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
 
 - (void)viewDidAppear {
     [super viewDidAppear];
+    [self refreshState];   // another page may have changed the engine or the model
     [self.edge refresh];
     [self.view.window makeFirstResponder:self.editor];
 }
@@ -572,6 +679,7 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
 }
 
 - (void)themeChanged {
+    [self highlightPauses];
     [self refreshMood];
     [self refreshState];
     [self refreshVoiceHint];
@@ -584,7 +692,10 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     NSString *mood = [NSUserDefaults.standardUserDefaults stringForKey:@"styleMood"] ?: @"neutral";
     NSArray<NSDictionary *> *moods = [OVSettings moods];
     NSUInteger idx = [[moods valueForKey:@"id"] indexOfObject:mood];
-    if (idx == NSNotFound) {
+    if ([mood isEqualToString:@"words"]) {
+        self.moodPicker.selectedIndex = moods.count;
+        self.moodName.stringValue = [NSUserDefaults.standardUserDefaults stringForKey:@"moodWords"] ?: @"";
+    } else if (idx == NSNotFound) {
         self.moodPicker.selectedIndex = -1;
         self.moodName.stringValue = L(@"Custom");
     } else {
@@ -598,7 +709,19 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
 
 - (void)moodPicked:(OVSegmented *)c {
     if (c.selectedIndex < 0) return;
-    NSString *mood = [OVSettings moods][c.selectedIndex][@"id"];
+    NSArray<NSDictionary *> *moods = [OVSettings moods];
+    if (c.selectedIndex >= (NSInteger)moods.count) {   // the last one: an emotion described in words
+        NSString *words = AskName(L(@"How should it sound?"), L(@"Use"), [NSUserDefaults.standardUserDefaults stringForKey:@"moodWords"], L(@"In English: proud and solemn, slow"));
+        if (words) {
+            [OVSettings applyMood:@"neutral"];
+            [NSUserDefaults.standardUserDefaults setObject:words forKey:@"moodWords"];
+            [NSUserDefaults.standardUserDefaults setObject:@"words" forKey:@"styleMood"];
+        }
+        [self syncControls];
+        [self refreshMood];
+        return;
+    }
+    NSString *mood = moods[c.selectedIndex][@"id"];
     if ([[self selectedVoice] workerSpecForMood:mood]) {
         // the feeling comes from the voice's own recording of it: the sliders stay neutral so they don't add a second layer
         [OVSettings applyMood:@"neutral"];
@@ -612,7 +735,7 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
 
 - (void)resetStyle:(id)s {
     [OVSettings applyMood:@"neutral"];
-    for (NSString *k in @[@"speed", @"styleVolume"]) [NSUserDefaults.standardUserDefaults removeObjectForKey:k];
+    for (NSString *k in @[@"speed", @"styleVolume", @"voxCfg"]) [NSUserDefaults.standardUserDefaults removeObjectForKey:k];
     [self syncControls];
     [self textDidChange:[NSNotification notificationWithName:NSTextDidChangeNotification object:nil]];
 }
@@ -628,6 +751,20 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
                        @[L(@"Question: “Eh?”"), @"question-ei"], @[L(@"Question: “Yi?”"), @"question-yi"],
                        @[L(@"Question: “Huh?” (English)"), @"question-en"], @[],
                        @[L(@"Agreement: “Uh-huh” (English)"), @"confirmation-en"], @[L(@"Displeasure: “Hmm…”"), @"dissatisfaction-hnn"]];
+    // emotions hold until the next one; the word put into the text is in the language of the interface
+    NSArray<NSArray<NSString *> *> *emotions = @[
+        @[L(@"Anger"), L(@"angry")], @[L(@"Joy"), L(@"happy")], @[L(@"Sadness"), L(@"sad")], @[L(@"Fear"), L(@"scared")],
+        @[L(@"Surprise"), L(@"surprised")], @[L(@"Sarcasm"), L(@"sarcastic")], @[L(@"Tenderness"), L(@"tender")],
+        @[L(@"Delight"), L(@"excited")], @[L(@"Irritation"), L(@"irritated")], @[L(@"Seriousness"), L(@"serious")],
+        @[L(@"Tiredness"), L(@"tired")], @[L(@"Whisper"), L(@"whisper")], @[L(@"As usual"), L(@"neutral")]];
+    NSMenu *feel = [NSMenu new];
+    for (NSArray<NSString *> *e in emotions) {
+        NSMenuItem *mi = [feel addItemWithTitle:e[0] action:@selector(insertSound:) keyEquivalent:@""];
+        mi.target = self;
+        mi.representedObject = e[1];
+    }
+    [menu addItemWithTitle:L(@"Emotion of what follows") action:nil keyEquivalent:@""].submenu = feel;
+    [menu addItem:NSMenuItem.separatorItem];
     for (NSArray *it in items) {
         if (!it.count) { [menu addItem:NSMenuItem.separatorItem]; continue; }
         NSMenuItem *mi = [menu addItemWithTitle:it[0] action:@selector(insertSound:) keyEquivalent:@""];
@@ -648,11 +785,33 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     [self.view.window makeFirstResponder:tv];
 }
 
-#pragma mark Tune popover (LoRA, accent removal)
+#pragma mark Pauses
+
+- (void)showPauses:(NSButton *)b {
+    NSMenu *menu = [NSMenu new];
+    for (NSNumber *s in @[@0.3, @0.5, @1, @1.5, @2, @3, @5]) {
+        NSMenuItem *mi = [menu addItemWithTitle:[NSString stringWithFormat:L(@"%@ s of silence"), [NSNumberFormatter localizedStringFromNumber:s numberStyle:NSNumberFormatterDecimalStyle]]
+                                         action:@selector(insertSound:) keyEquivalent:@""];
+        mi.target = self;
+        mi.representedObject = [NSString stringWithFormat:@"pause %@", s];
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(b.bounds) + 4) inView:b];
+}
+
+/// The pause tags stand out in the text: they are instructions, not words.
+- (void)highlightPauses {
+    NSLayoutManager *lm = self.editor.layoutManager;
+    NSString *t = self.editor.string;
+    NSRange all = NSMakeRange(0, t.length);
+    [lm removeTemporaryAttribute:NSForegroundColorAttributeName forCharacterRange:all];
+    for (NSRegularExpression *tags in @[OVPauseRegex(), OVEmotionRegex()])
+        for (NSTextCheckingResult *m in [tags matchesInString:t options:0 range:all])
+            [lm addTemporaryAttribute:NSForegroundColorAttributeName value:OVColor(OVRoleAccent) forCharacterRange:m.range];
+}
+
+#pragma mark Tune popover (LoRA)
 
 - (void)buildTunePopover {
-    self.adaptCheck = OVCheckbox(L(@"Remove the sample’s accent in other languages"), @"adaptAccent");
-    self.adaptCheck.toolTip = L(@"When the text is in another language than the voice sample, the voice first says two short phrases in that language, three times each. The takes are scored by how much they sound like you and how cleanly they are pronounced; the two best become the voice’s sample for that language. Takes about two minutes, once per voice and language.");
     self.loraPopup = [OVPopup popup];
     self.loraPopup.target = self;
     self.loraPopup.action = @selector(loraPicked:);
@@ -662,7 +821,6 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     NSButton *more = OVButtonHeight(OVGhostButton(L(@"All settings…"), nil, self, @selector(openSettings:)), 28);
     NSGridView *g = [NSGridView gridViewWithViews:@[
         @[OVLabel(L(@"LoRA"), 13, NSFontWeightSemibold, nil), self.loraPopup],
-        @[OVLabel(L(@"Accent"), 13, NSFontWeightSemibold, nil), self.adaptCheck],
         @[[NSGridCell emptyContentView], more],
     ]];
     g.rowSpacing = 12;
@@ -689,15 +847,18 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
 
 - (void)syncControls {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    NSInteger steps = [d integerForKey:@"numStep"];
-    self.quality.selectedIndex = steps <= 20 ? 0 : steps <= 40 ? 1 : 2;
+    BOOL vox = [OVVox selected];
+    NSInteger steps = [d integerForKey:vox ? @"voxSteps" : @"numStep"];
+    self.quality.selectedIndex = vox ? (steps < 9 ? 0 : steps < 16 ? 1 : 2) : steps <= 20 ? 0 : steps <= 40 ? 1 : 2;
+    self.quality.toolTip = vox ? L(@"Decoding steps: 6 / 10 / 20") : L(@"Decoding steps: 16 / 32 / 64");
     self.adaptCheck.state = [OVSettings adaptAccent] ? NSControlStateValueOn : NSControlStateValueOff;
     for (OVSliderRow *s in self.styleSliders) [s refresh];
     NSInteger fi = [self.formatPopup indexOfItemWithRepresentedObject:[OVSettings exportFormatId]];
     if (fi >= 0 && fi != self.formatPopup.indexOfSelectedItem) [self.formatPopup selectItemAtIndex:fi];
     [self refreshMood];
-    if ([OVSettings adaptAccent] != self.lastAdaptAccent) {   // the accent checkbox (or Settings) changed it: the voice hint depends on it
-        self.lastAdaptAccent = [OVSettings adaptAccent];
+    NSString *how = [NSString stringWithFormat:@"%d %@ %@", [OVSettings adaptAccent], [d stringForKey:@"styleMood"], [d stringForKey:@"voxMode"]];
+    if (![how isEqualToString:self.lastHow]) {   // the accent checkbox, the mood or VoxCPM2's mode: the voice hint depends on them
+        self.lastHow = how;
         [self refreshVoiceHint];
     }
 }
@@ -705,12 +866,16 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
 - (void)refreshState {
     OVRuntime *rt = [OVRuntime shared];
     OVModels *mm = [OVModels shared];
+    BOOL vox = [OVVox selected];
     NSString *problem = nil;
     if (rt.state == OVRuntimeChecking || rt.state == OVRuntimeUnknown) problem = L(@"Looking for the OmniVoice engine…");
     else if (rt.state == OVRuntimeInstalling) problem = [NSString stringWithFormat:L(@"Installing the engine: %@"), rt.stepTitle];
     else if (rt.state != OVRuntimeReady) problem = L(@"The OmniVoice engine isn’t installed.");
-    else if (!mm.ttsModel) problem = L(@"The OmniVoice model isn’t downloaded.");
-    OVModel *lora = mm.loraSelection;
+    else if (MoreSelected()) problem = [self moreProblem];
+    else if ([self missingDiskOfKind:vox ? OVModelVox : OVModelTTS]) problem = [self missingDiskOfKind:vox ? OVModelVox : OVModelTTS];
+    else if (vox && !mm.voxModel) problem = L(@"VoxCPM2 is not downloaded yet (5 GB).");
+    else if (!vox && !mm.ttsModel) problem = L(@"The OmniVoice model isn’t downloaded.");
+    OVModel *lora = MoreSelected() ? nil : [mm loraSelectionOfKind:vox ? OVModelVoxLoRA : OVModelLoRA];
     if (!problem && lora && !lora.installed)
         problem = lora.downloading ? [NSString stringWithFormat:L(@"Downloading LoRA “%@” — %.0f%%"), lora.title, lora.progress * 100]
                                    : (lora.error ? [NSString stringWithFormat:L(@"LoRA “%@” isn’t downloaded: %@"), lora.title, lora.error] : [NSString stringWithFormat:L(@"LoRA “%@” isn’t downloaded"), lora.title]);
@@ -722,13 +887,14 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     BOOL busy = edge ? self.edge.busy : self.job.active;   // a busy engine only queues the next take, so it does not disable the button
     self.synthButton.enabled = !busy && !self.exporting && problem == nil;
     self.batchButton.enabled = self.synthButton.enabled;
-    self.stopButton.hidden = !busy;
+    self.stopButton.hidden = !busy && !OVLivePlayer.shared.playing;   // the end of a live take sounds after its task is over
     self.progress.hidden = !busy && self.progress.doubleValue <= 0;
     // a ghost pill cannot be tinted, so an active adapter is shown by name
     self.tuneButton.title = lora ? [NSString stringWithFormat:L(@"LoRA · %@"), lora.title.length > 16 ? [[lora.title substringToIndex:15] stringByAppendingString:@"…"] : lora.title] : L(@"LoRA");
     self.tuneButton.toolTip = lora ? [NSString stringWithFormat:L(@"LoRA “%@” is on. LoRA and accent removal"), lora.title] : L(@"LoRA and accent removal");
     [self refreshMemory];
     [self refreshEdgeLayout:problem];
+    [self refreshEngine];
 
     OVModel *asrDl = nil;
     for (OVModel *m in [mm modelsOfKind:OVModelASR]) if (m.downloading) asrDl = m;
@@ -736,8 +902,94 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     self.improveHint.stringValue = !on ? L(@"checks every phrase") :
         asrDl ? [NSString stringWithFormat:L(@"downloading Whisper — %.0f%%"), asrDl.progress * 100] :
         mm.asrModel ? [NSString stringWithFormat:L(@"%ld takes per phrase, best kept"), (long)[NSUserDefaults.standardUserDefaults integerForKey:@"improveAttempts"]] :
-                      L(@"downloads Whisper on first run");
+                      L(@"downloads Whisper when needed");
     [self refreshVoiceHint];
+    [self refreshModelHint];
+}
+
+/// The disk of the model, when none of this kind is here and one was last seen on a disk that is away.
+- (nullable NSString *)missingDiskOfKind:(OVModelKind)kind {
+    OVModels *mm = [OVModels shared];
+    if (kind == OVModelVox ? mm.voxModel != nil : mm.ttsModel != nil) return nil;
+    for (OVModel *m in [mm modelsOfKind:kind])
+        if (m.missingVolume) return [NSString stringWithFormat:L(@"The model is on disk %@, which isn’t connected"), m.missingVolume];
+    return nil;
+}
+
+- (nullable NSString *)moreProblem {
+    OVModels *mm = [OVModels shared];
+    if (mm.moreModel) return nil;
+    OVModel *m = mm.moreSelection;
+    if (m.downloading) return [NSString stringWithFormat:L(@"Downloading %@ — %.0f%%"), m.title, m.progress * 100];
+    if (m.missingVolume) return [NSString stringWithFormat:L(@"The model is on disk %@, which isn’t connected"), m.missingVolume];
+    if (m.error) return [NSString stringWithFormat:L(@"%@ isn’t downloaded: %@"), m.title, m.error];
+    return L(@"No model for this engine is downloaded yet.");
+}
+
+/// The catalog entry of the chosen engine.
+- (nullable NSDictionary *)engineEntry {
+    OVModels *mm = [OVModels shared];
+    NSString *identifier = MoreSelected() ? (mm.moreModel ?: mm.moreSelection).catalogId : [OVVox selected] ? @"voxcpm2" : @"omnivoice";
+    return identifier ? [OVCatalog modelWithId:identifier] : nil;
+}
+
+- (NSSet<NSString *> *)downloadedIds {
+    NSMutableSet *ids = [NSMutableSet set];
+    for (OVModel *m in [OVModels shared].all) if (m.installed && m.catalogId) [ids addObject:m.catalogId];
+    return ids;
+}
+
+- (NSArray<NSDictionary *> *)modelsForTextLanguage {
+    NSString *language = [self textLanguage];
+    if (!language) return @[];
+    return [OVCatalog modelsForLanguage:language installed:[self downloadedIds]
+                                 memory:NSProcessInfo.processInfo.physicalMemory / 1073741824.0 models:[OVCatalog entries]] ?: @[];
+}
+
+/// Shown when no downloaded model knows the language of the text, or the chosen one doesn't and another does.
+- (void)refreshModelHint {
+    NSString *text = [self.editor.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *language = text.length ? [self textLanguage] : nil;
+    NSArray<NSDictionary *> *knowers = language && !self.edge.selected ? [self modelsForTextLanguage] : @[];
+    NSSet *here = [self downloadedIds];
+    BOOL downloaded = NO;
+    for (NSDictionary *m in knowers) if ([here containsObject:m[@"id"]]) downloaded = YES;
+    NSDictionary *current = [self engineEntry];
+    BOOL knows = current && [OVCatalog model:current knows:language ?: @""];
+    BOOL show = knowers.count && (!downloaded || !knows);
+    self.modelRow.hidden = !show;
+    if (!show) return;
+    self.modelText.stringValue = [NSString stringWithFormat:L(@"Text in %@. What should speak it?"), [OVLocale spokenLanguage:language]];
+    self.modelButton.title = downloaded ? L(@"Switch") : L(@"Choose a model");
+}
+
+- (void)fillModelMenu:(NSMenu *)menu {
+    [menu removeAllItems];
+    NSSet *here = [self downloadedIds];
+    for (NSDictionary *entry in [self modelsForTextLanguage]) {
+        if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
+        NSMenuItem *it = [menu addItemWithTitle:entry[@"title"] action:@selector(pickModel:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = entry[@"id"];
+        it.attributedTitle = ModelMenuTitle(entry, [here containsObject:entry[@"id"]]);
+    }
+}
+
+/// Choosing = downloading it (when needed) and making it the engine.
+- (void)pickModel:(NSMenuItem *)it {
+    OVModels *mm = [OVModels shared];
+    NSDictionary *entry = [OVCatalog modelWithId:it.representedObject];
+    OVModel *m = [mm modelForCatalogId:it.representedObject];
+    if (!entry || !m) return;
+    if (!m.installed && m.missingVolume) {
+        self.status.stringValue = [NSString stringWithFormat:L(@"The model is on disk %@, which isn’t connected"), m.missingVolume];
+        return;
+    }
+    [NSUserDefaults.standardUserDefaults setObject:entry[@"family"] forKey:@"speechEngine"];
+    if (!m.installed) [mm download:m];
+    [mm select:m];
+    [self.edge refresh];
+    [self refreshState];
 }
 
 /// "Engine 1.3 GB · peak 2.1 · free 2.7 GB" — live while the engine runs.
@@ -766,7 +1018,9 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     [self.loraPopup removeAllItems];
     NSMenu *menu = self.loraPopup.menu;
     [menu addItemWithTitle:L(@"No LoRA") action:nil keyEquivalent:@""].representedObject = @"";
-    NSArray *loras = [mm modelsOfKind:OVModelLoRA];
+    OVModelKind kind = [OVVox selected] ? OVModelVoxLoRA : OVModelLoRA;
+    OVModel *chosen = [mm loraSelectionOfKind:kind];
+    NSArray *loras = [mm modelsOfKind:kind];
     if (loras.count) [menu addItem:NSMenuItem.separatorItem];
     for (OVModel *m in loras) {
         NSString *title = m.installed ? m.title : m.downloading ? [NSString stringWithFormat:@"%@ (%.0f%%)", m.title, m.progress * 100]
@@ -774,15 +1028,18 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
         [menu addItemWithTitle:title action:nil keyEquivalent:@""].representedObject = m.repo;
     }
     [menu addItem:NSMenuItem.separatorItem];
-    [menu addItemWithTitle:L(@"Find LoRA on Hugging Face…") action:nil keyEquivalent:@""].representedObject = @"__find__";
-    NSInteger idx = mm.loraSelection ? [self.loraPopup indexOfItemWithRepresentedObject:mm.loraSelection.repo] : 0;
+    if (kind == OVModelVoxLoRA) [menu addItemWithTitle:L(@"Train a voice…") action:nil keyEquivalent:@""].representedObject = @"__train__";
+    else [menu addItemWithTitle:L(@"Find LoRA on Hugging Face…") action:nil keyEquivalent:@""].representedObject = @"__find__";
+    NSInteger idx = chosen ? [self.loraPopup indexOfItemWithRepresentedObject:chosen.repo] : 0;
     [self.loraPopup selectItemAtIndex:MAX(0, idx)];
 }
 
 - (void)loraPicked:(NSPopUpButton *)p {
     NSString *rep = p.selectedItem.representedObject;
     if ([rep isEqualToString:@"__find__"]) { [self reloadLoRAs]; [self.tunePopover close]; OVNavigate(@"models"); return; }
-    [[OVModels shared] selectLoRA:rep.length ? [[OVModels shared] modelForRepo:rep] : nil];
+    if ([rep isEqualToString:@"__train__"]) { [self reloadLoRAs]; [self.tunePopover close]; OVNavigate(@"training"); return; }
+    if (rep.length) [[OVModels shared] selectLoRA:[[OVModels shared] modelForRepo:rep]];
+    else [[OVModels shared] clearLoRAOfKind:[OVVox selected] ? OVModelVoxLoRA : OVModelLoRA];
     if (![OVWorker shared].busy) [[OVWorker shared] stop]; // next synthesis loads the new combination
 }
 
@@ -794,13 +1051,16 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     NSString *sel = [NSUserDefaults.standardUserDefaults stringForKey:@"voice"];
     [self.voicePopup removeAllItems];
     NSMenu *menu = self.voicePopup.menu;
+    BOOL vox = [OVVox selected], more = MoreSelected();
     for (OVVoice *v in [OVVoices shared].all) {
-        NSMenuItem *it = [menu addItemWithTitle:v.ready ? v.name : [NSString stringWithFormat:L(@"%@ (not ready)"), v.name] action:nil keyEquivalent:@""];
+        BOOL ready = v.ready || ((vox || more) && [OVVox canUse:v]);
+        NSMenuItem *it = [menu addItemWithTitle:ready ? v.name : [NSString stringWithFormat:L(@"%@ (not ready)"), v.name] action:nil keyEquivalent:@""];
         it.representedObject = v.identifier;
-        it.enabled = v.ready;
+        it.enabled = ready;
     }
     if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
-    [menu addItemWithTitle:L(@"No cloning (model’s own voice)") action:nil keyEquivalent:@""].representedObject = kAutoVoice;
+    if (!more)   // the other models only copy a voice
+        [menu addItemWithTitle:vox ? L(@"New voice from a description") : L(@"No cloning (model’s own voice)") action:nil keyEquivalent:@""].representedObject = kAutoVoice;
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *add = [menu addItemWithTitle:L(@"Clone new voice…") action:nil keyEquivalent:@""];
     add.representedObject = @"__new__";
@@ -817,39 +1077,113 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     if (self.moodName) [self refreshMood];
 }
 
-/// Avatar, sample button and a hint when the text's language differs from the sample's.
+/// The controls that differ between the two engines of this Mac.
+- (void)refreshEngine {
+    BOOL vox = [OVVox selected], edge = self.edge.selected, more = MoreSelected();
+    NSString *engine = vox ? @"voxcpm2" : edge ? @"edge" : more ? @"more" : @"omnivoice";
+    self.moreControls.hidden = !more;
+    self.omniBlock.hidden = edge || more;
+    self.improveBox.hidden = edge || more;
+    self.tuneButton.hidden = more;
+    NSDictionary *entry = more ? [self engineEntry] : nil;
+    self.moreEmotion.hidden = ![entry[@"does"] containsObject:@"emotion"];
+    if (more) { [self.moreSpeed refresh]; [self.moreEmotion refresh]; }
+    self.vox.view.hidden = !vox;   // OmniVoice without cloning shows its description part too (refreshVoiceHint)
+    self.engineHint.stringValue = vox ? L(@"Says it the way you describe, invents voices, 48 kHz. 30 languages, for Macs with 16 GB; the 8-bit model for 8 GB.")
+        : edge ? L(@"Microsoft’s ready-made voices. The text goes to their servers.")
+        : more ? (entry ? [NSString stringWithFormat:@"%@ %@", L(entry[@"strong"]), L(entry[@"weak"])] : @"") : L(@"Clones a voice and speaks 600+ languages.");
+    if ([engine isEqualToString:self.shownEngine]) return;
+    self.shownEngine = engine;
+    if (!more && !edge) { [self.speedRow refresh]; }
+    [OVLivePlayer.shared stop];
+    [self reloadVoices];
+    [self reloadLoRAs];
+    [self syncControls];
+}
+
+/// VoxCPM2: the same line about the voice; no pronunciation training, and only its 30 languages.
+- (void)refreshVoxHint:(OVVoice *)v {
+    NSString *text = [self textLanguage];
+    BOOL unknown = text && ![[OVVox languages] containsObject:text];
+    if (unknown) [self showVoiceLine:[NSString stringWithFormat:L(@"VoxCPM2 was not taught %@: it will sound wrong. OmniVoice speaks it well."), [OVLocale nameForLanguage:text]] warn:YES download:NO];
+    else if (!v) [self showVoiceLine:L(@"VoxCPM2 creates it from your words") warn:NO download:NO];
+    else [self showLanguagesOfVoice:v narratorOnly:YES];
+    self.voiceHint.toolTip = unknown ? self.voiceHint.stringValue : nil;
+    self.designRow.hidden = YES;
+    self.pronRow.hidden = YES;
+    self.moodBlock.hidden = [self.vox hidesMoodForVoice:v];
+    [self.vox refreshForVoice:v];
+}
+
+/// Avatar, sample button and what the voice will do with the text's language.
 - (void)refreshVoiceHint {
     OVVoice *v = [self selectedVoice];
     [self.avatar setName:v.name];
     self.sampleButton.hidden = v == nil;
-    NSString *lang = v.language ?: (v.refText.length ? [OVLocale detectLanguage:v.refText] : nil);
-    NSString *hint = v ? (lang ? [NSString stringWithFormat:L(@"%@ sample · %@"), OVFormatDuration(v.seconds), [OVLocale nameForLanguage:lang]]
-                               : [NSString stringWithFormat:L(@"%@ sample"), OVFormatDuration(v.seconds)])
-                       : L(@"Built-in voice of the model");
-    NSString *sampleLang = lang;
-    NSString *textLang = [self textLanguage];
-    BOOL mismatch = sampleLang && textLang && ![sampleLang isEqualToString:textLang];
-    BOOL adapts = mismatch && [v adaptsToLanguage:textLang];
-    BOOL cleans = !mismatch && v.accented && textLang && [v adaptsToLanguage:textLang];  // accented sample, its own language
-    NSString *from = mismatch ? [OVLocale nameForLanguage:sampleLang] : nil, *to = mismatch ? [OVLocale nameForLanguage:textLang] : nil;
-    if (cleans)
-        hint = [v.adaptedLanguages containsObject:textLang]
-            ? [NSString stringWithFormat:L(@"%@ sample with an accent → clean %@"), OVFormatDuration(v.seconds), [OVLocale nameForLanguage:textLang]]
-            : [NSString stringWithFormat:L(@"%@ sample with an accent → clean %@ after the first run (about two minutes)"), OVFormatDuration(v.seconds), [OVLocale nameForLanguage:textLang]];
-    else if (adapts)
-        hint = [v.adaptedLanguages containsObject:textLang]
-            ? [NSString stringWithFormat:L(@"%@ sample → %@ without its accent"), from, to]
-            : [NSString stringWithFormat:L(@"%@ sample → %@: the accent is removed on the first run (about a minute)"), from, to];
-    else if (mismatch)
-        hint = [NSString stringWithFormat:L(@"%@ sample — its accent carries over into %@"), from, to];
-    self.voiceHint.stringValue = hint;
-    self.voiceHint.textColor = OVColor(mismatch && !adapts ? OVRoleWarn : OVRoleMuted);
-    self.voiceHint.toolTip = cleans ? L(@"The sample has a noticeable accent (Whisper finds its own transcript unlikely). The voice first says two short phrases in this language several times; the takes that sound most like you and most native become its sample, so the accent fades. Switch it off under the sliders button to keep the accent.")
-                           : adapts ? L(@"The voice first says a short phrase in the new language; the cleanest take becomes its sample for that language, so the accent of the original sample doesn’t carry over. Switch it off under the sliders button to keep the accent.")
-                           : mismatch ? L(@"Train the voice’s pronunciation in this language (Train… next to the voice), or turn on “Remove the sample’s accent” under the sliders button.") : nil;
-    self.designRow.hidden = v != nil;  // voice design tags only work for the model’s own voice
+    if ([OVVox selected]) { [self refreshVoxHint:v]; return; }
+    if (MoreSelected() && !self.edge.selected) {
+        [self showVoiceLine:v ? L(@"The model copies this voice from its sample") : L(@"Clone a voice on the Voices page first") warn:v == nil download:NO];
+        self.voiceHint.toolTip = nil;
+        self.vox.view.hidden = YES;
+        self.designRow.hidden = YES;
+        self.pronRow.hidden = YES;
+        return;
+    }
+    self.moodBlock.hidden = NO;
+    self.voiceHint.toolTip = nil;
+    if (v) [self showLanguagesOfVoice:v narratorOnly:NO];
+    else [self showVoiceLine:L(@"Built-in voice of the model") warn:NO download:NO];
+    BOOL described = !v && !self.edge.selected && [OVModels shared].voxModel != nil;
+    self.vox.view.hidden = !described;
+    if (described) [self.vox refreshDescribedOnly];
+    // voice design tags only work for the model’s own voice
+    self.designRow.hidden = v != nil || (described && [OVVox designDescription].length);
     [self refreshPronunciation];
 }
+
+/// "Voice recorded in Russian. This text will be spoken in English in your voice." — the same for both engines.
+/// narratorOnly: VoxCPM2 speaks through a narrator only in the languages that ship one (OmniVoice also designs one).
+- (void)showLanguagesOfVoice:(OVVoice *)v narratorOnly:(BOOL)narratorOnly {
+    NSString *from = v.language, *to = [self textLanguage];   // the request goes by the same language (adaptsToLanguage:)
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    BOOL direct = narratorOnly && [[d stringForKey:@"voxMode"] isEqualToString:@"ultimate"];
+    OVNativeAccent *seedvc = [OVNativeAccent shared];
+    BOOL narrated = !narratorOnly || (to && [NSBundle.mainBundle pathForResource:[to stringByAppendingString:@"-m"] ofType:@"wav" inDirectory:@"py/narrators"]);
+    OVAccentLine line = OVAccentLineFor(from, to, v.accented, !narratorOnly && to && [v trainingInfo:to][@"trained"], seedvc.installed, [OVSettings adaptAccent], narrated, direct);
+    NSString *recorded = from ? [NSString stringWithFormat:L(@"Voice recorded in %@."), [OVLocale spokenLanguage:from]]
+                              : [NSString stringWithFormat:L(@"%@ recording"), OVFormatDuration(v.seconds)];
+    NSString *say = recorded;
+    if (line == OVAccentLineInVoice)
+        say = [NSString stringWithFormat:L(@"%@ This text will be spoken in %@ in your voice."), recorded, [OVLocale spokenLanguage:to]];
+    else if (line == OVAccentLineOff)
+        say = [NSString stringWithFormat:L(@"%@ This text will be spoken in %@ in your voice, with your accent."), recorded, [OVLocale spokenLanguage:to]];
+    else if (line == OVAccentLineKeeps)
+        say = [NSString stringWithFormat:L(@"%@ This text will be spoken in %@. The original accent stays in this mode."), recorded, [OVLocale spokenLanguage:to]];
+    else if (line == OVAccentLineDownload) {
+        say = [NSString stringWithFormat:L(@"%@ This text will be spoken in %@. Until then the original accent stays."), recorded, [OVLocale spokenLanguage:to]];
+        if (seedvc.installing)
+            say = [say stringByAppendingFormat:@"\n%@", [NSString stringWithFormat:L(@"Downloading: %.0f%% · %@"), seedvc.progress * 100, seedvc.step]];
+        else if ([OVNetwork decisionFor:OVNetModelDownload] == OVNetBlockedOffline)
+            say = [say stringByAppendingFormat:@"\n%@", L(@"Offline mode is on. Turn it off in Settings to download it.")];
+        else if (seedvc.error)
+            say = [say stringByAppendingFormat:@"\n%@", [NSString stringWithFormat:L(@"Couldn’t download: %@"), seedvc.error]];
+        [self showVoiceLine:say warn:YES download:!seedvc.installing && [OVNetwork decisionFor:OVNetModelDownload] != OVNetBlockedOffline];
+        return;
+    }
+    [self showVoiceLine:say warn:NO download:NO];
+    // the switch stands where it changes something: another language (or an accented sample), not learned by training
+    BOOL trained = !narratorOnly && to && [v trainingInfo:to][@"trained"];
+    self.adaptCheck.hidden = !(from && to && (![from isEqualToString:to] || v.accented) && !direct && !trained && narrated && seedvc.installed);
+}
+
+- (void)showVoiceLine:(NSString *)text warn:(BOOL)warn download:(BOOL)download {
+    self.voiceHint.stringValue = text;
+    self.voiceHint.textColor = OVColor(warn ? OVRoleWarn : OVRoleMuted);
+    self.accentDownload.hidden = !download;
+    self.adaptCheck.hidden = YES;
+}
+
+- (void)downloadAccent:(id)s { [[OVNativeAccent shared] install]; }
 
 /// "Pronunciation · English — 72% · likeness 66%": the last numbers measured for this voice and language.
 - (void)refreshPronunciation {
@@ -899,8 +1233,9 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
 
 - (void)qualityPicked:(OVSegmented *)s {
     if (s.selectedIndex < 0) return;
-    NSInteger steps = ((NSNumber *)@[@16, @32, @64][s.selectedIndex]).integerValue;
-    [NSUserDefaults.standardUserDefaults setInteger:steps forKey:@"numStep"];
+    BOOL vox = [OVVox selected];
+    NSNumber *steps = (vox ? @[@6, @10, @20] : @[@16, @32, @64])[(NSUInteger)MIN(2, s.selectedIndex)];
+    [NSUserDefaults.standardUserDefaults setObject:steps forKey:vox ? @"voxSteps" : @"numStep"];
 }
 
 - (void)buildLanguageMenu {
@@ -935,6 +1270,11 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     self.langPopup.toolTip = [NSString stringWithFormat:@"%@\n%@", self.detectedHint.stringValue, L(@"Speech language. Auto-detect recognizes it from the text.")];
     if (self.langPopup.indexOfSelectedItem == 0) [self.langPopup synchronizeTitleAndSelectedItem];
     [self refreshVoiceHint];
+    [self refreshModelHint];
+}
+
+- (void)openText:(NSNotification *)n {
+    [self.editor insertText:n.object replacementRange:NSMakeRange(0, self.editor.string.length)];
 }
 
 - (void)textDidChange:(NSNotification *)n {
@@ -942,10 +1282,11 @@ static void FillFormatPopup(OVPopup *popup, NSString *selectedId) {
     [self performSelector:@selector(refreshDetectedLanguage) withObject:nil afterDelay:0.4];
     NSString *t = self.editor.string;
     [NSUserDefaults.standardUserDefaults setObject:t forKey:@"draftText"];
-    NSUInteger chars = [t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length;
+    [self highlightPauses];
+    NSUInteger chars = OVStripPauses([t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]).length;
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     double sec = chars / 14.0 / MAX(0.5, [d doubleForKey:@"speed"] * (1 + 0.1 * [d doubleForKey:@"styleEnergy"]));
-    self.counter.stringValue = chars ? [NSString stringWithFormat:L(@"%lu chars · about %@ of speech"), (unsigned long)chars, OVFormatDuration(sec)] : @"";
+    self.counter.stringValue = chars ? [NSString stringWithFormat:L(@"%lu chars · about %@ of speech"), (unsigned long)chars, OVFormatDuration(sec + OVPauseSeconds(t))] : @"";
 }
 
 #pragma mark Stress marks
@@ -1028,7 +1369,7 @@ static BOOL IsVowel(unichar c) {
 }
 
 - (void)presetSave:(id)s {
-    NSString *name = AskName(L(@"Save the current settings as a preset"), L(@"Save"), nil);
+    NSString *name = AskName(L(@"Save the current settings as a preset"), L(@"Save"), nil, L(@"Name"));
     if (!name) return;
     OVPreset *p = [OVPreset new];
     p.name = name;
@@ -1048,7 +1389,7 @@ static BOOL IsVowel(unichar c) {
 - (void)presetRename:(id)s {
     OVPreset *p = [self selectedPreset];
     if (!p) return;
-    NSString *name = AskName(L(@"Rename the preset"), L(@"Rename"), p.name);
+    NSString *name = AskName(L(@"Rename the preset"), L(@"Rename"), p.name, L(@"Name"));
     if (name) [[OVPresets shared] rename:p to:name];
 }
 
@@ -1099,6 +1440,10 @@ static BOOL IsVowel(unichar c) {
 
 #pragma mark Export format
 
+- (void)loudnessPicked:(NSPopUpButton *)pop {
+    [NSUserDefaults.standardUserDefaults setObject:pop.selectedItem.representedObject forKey:@"fileLoudness"];
+}
+
 - (void)formatPicked:(NSPopUpButton *)pop {
     NSString *fid = pop.selectedItem.representedObject;
     if (!fid) return;
@@ -1106,10 +1451,14 @@ static BOOL IsVowel(unichar c) {
     if (![fid isEqualToString:@"wav"]) [NSUserDefaults.standardUserDefaults setInteger:-1 forKey:@"exportQuality"];
 }
 
-/// The last recording in the chosen format, wherever the user says.
+/// A recording in the chosen format, wherever the user says: the last one here, any other from its "…" menu.
 - (void)saveAs:(id)s {
-    OVGeneration *g = self.lastResultPath ? [self generationForPath:self.lastResultPath] : [OVHistory shared].all.firstObject;
+    OVGeneration *g = [self shownTake];
     if (!g) { self.status.stringValue = L(@"Make a recording first"); return; }
+    [self saveTake:g];
+}
+
+- (void)saveTake:(OVGeneration *)g {
     NSString *fid = self.formatPopup.selectedItem.representedObject ?: @"wav";
     OVExportFormat fmt = [OVExport formatForIdentifier:fid];
     NSSavePanel *panel = [NSSavePanel savePanel];
@@ -1136,6 +1485,26 @@ static BOOL IsVowel(unichar c) {
     });
 }
 
+- (nullable OVGeneration *)shownTake {
+    return (self.lastResultPath ? [self generationForPath:self.lastResultPath] : nil) ?: [OVHistory shared].all.firstObject;
+}
+
+- (BOOL)allows:(SEL)action {
+    if (action == @selector(synthesize:))
+        return self.synthButton.enabled && [self.editor.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length;
+    if (action == @selector(stop:)) return !self.stopButton.hidden;
+    if (action == @selector(playShownTake:) && !self.stopButton.hidden) return NO;   // an older take must not cut a live one
+    return [self shownTake] != nil;
+}
+
+- (void)showSubtitles:(id)s {
+    OVGeneration *g = [self shownTake];
+    __weak typeof(self) w = self;
+    if (g) [OVSubtitles showForTake:g window:self.view.window status:^(NSString *t) { w.status.stringValue = t; }];
+}
+
+- (void)playShownTake:(id)s { OVGeneration *g = [self shownTake]; if (g) [[OVPlayer shared] play:g.path]; }
+
 - (void)showBatch:(id)s {
     if (self.view.window) [OVBatchSheet showInWindow:self.view.window];
 }
@@ -1155,7 +1524,7 @@ static BOOL IsVowel(unichar c) {
     }
     NSString *voiceId = self.voicePopup.selectedItem.representedObject;
     OVVoice *voice = [[OVVoices shared] voiceWithId:voiceId ?: @""];
-    if (!voice && ![voiceId isEqualToString:kAutoVoice]) {
+    if (!voice && (![voiceId isEqualToString:kAutoVoice] || MoreSelected())) {
         self.status.stringValue = L(@"Clone a voice on the Voices page first");
         return;
     }
@@ -1164,8 +1533,15 @@ static BOOL IsVowel(unichar c) {
 
 - (void)synthesizeText:(NSString *)text voice:(OVVoice *)voice improve:(BOOL)improve {
     if (!self.synthButton.enabled) return;
-    NSDictionary *spec = [OVSettings modelSpec];
-    if (!spec) { OVNavigate(@"setup"); return; }
+    BOOL vox = [OVVox selected], more = MoreSelected();
+    NSDictionary *spec = more ? [[OVModels shared] moreSpec] : vox ? [OVVox modelSpec] : [OVSettings modelSpec];
+    if (!spec) { OVNavigate(vox || more ? @"models" : @"setup"); return; }
+    if (more && !voice) { self.status.stringValue = L(@"Clone a voice on the Voices page first"); return; }
+    if (more) improve = NO;
+    if (vox && !voice && ![OVVox designDescription].length && ![OVVox chosenCard]) {
+        self.status.stringValue = L(@"Describe the voice first: VoxCPM2 creates it from your words.");
+        return;
+    }
     if (improve && ![OVModels shared].asrModel) {
         // Whisper is needed to check clarity: fetch it, then continue by itself
         self.status.stringValue = L(@"Downloading Whisper to check clarity — speech will start by itself…");
@@ -1185,21 +1561,64 @@ static BOOL IsVowel(unichar c) {
     OVSynthApplyChain(req, self.effects.activeChain, out);
     if (voice) { req[@"voice"] = [voice workerSpecForLanguage:language]; req[@"_voiceId"] = voice.identifier; }   // _voiceId: a note for the history entry, not sent to the engine
     // the chosen mood has its own recording in this voice: speak from that sample (2.1)
-    NSDictionary *moodSpec = voice ? [voice workerSpecForMood:[NSUserDefaults.standardUserDefaults stringForKey:@"styleMood"]] : nil;
-    if (moodSpec) req[@"voice"] = moodSpec;
+    NSDictionary *moodSpec = voice ? [voice workerSpecForMood:[NSUserDefaults.standardUserDefaults stringForKey:@"styleMood"] language:language] : nil;
+    if (!vox) [OVSettings addEmotion:req mood:[NSUserDefaults.standardUserDefaults stringForKey:@"styleMood"]];
+    if (moodSpec) {   // the mood may have been picked while a voice without the recording was selected: its sliders still stand
+        req[@"voice"] = moodSpec;
+        req[@"params"] = [OVSettings params:req[@"params"] overRecordingOfMood:[NSUserDefaults.standardUserDefaults stringForKey:@"styleMood"]];
+    }
+    if (more) {   // none of the other engines' extras: model, voice, text, language, speed, emotion
+        req[@"voice"] = voice.workerSpec;
+        [[OVModels shared] fillMoreRequest:req];
+    }
     // accent removal picks its best take with Whisper when it is there (it works without, too)
-    if ([voice adaptsToLanguage:language] && [OVModels shared].asrModel) req[@"asr_path"] = [OVModels shared].asrModel.localPath;
+    if (vox) [OVVox fillRequest:req voice:voice mood:[NSUserDefaults.standardUserDefaults stringForKey:@"styleMood"]
+                           live:!improve && [NSUserDefaults.standardUserDefaults boolForKey:@"autoPlay"]];
+    else if (!more && [voice adaptsToLanguage:language] && [OVModels shared].asrModel) req[@"asr_path"] = [OVModels shared].asrModel.localPath;
+    if (!vox && !more && !voice && [OVModels shared].voxModel && [OVVox designDescription].length) {   // the described voice, spoken by OmniVoice
+        req[@"design"] = [OVVox design];
+        req[@"vox_model"] = [OVVox modelSpec];
+    }
     if (improve) {
         NSMutableDictionary *imp = [[OVSettings improveParams] mutableCopy];
         imp[@"asr_path"] = [OVModels shared].asrModel.localPath;
         req[@"improve"] = imp;
     }
 
+    if (!more) [OVNativeAccent attach:req];
     [[OVPlayer shared] stop];
     NSString *submitError = nil;
     __weak typeof(self) w = self;
     OVJob *job = [OVJobs.shared submitKind:OVJobKindSynth request:req origin:@"app" onFinish:^(OVJob *j) { [w jobFinished:j]; } error:&submitError];
     if (!job) { self.status.stringValue = submitError ?: L(@"The task could not be started."); return; }
+    if ([req[@"vox"][@"live"] boolValue]) [[OVPlayer shared] forgetLast];
+    if ([req[@"vox"][@"live"] boolValue]) [OVLivePlayer.shared beginExpecting:text.length / 13.0];
+    else [OVLivePlayer.shared stop];
+    [self watchJob:job];
+}
+
+/// Three new people from the description; each appears as soon as it can be listened to.
+- (void)createVoices {
+    if (self.job.active) return;
+    if (![OVVox designDescription].length) { self.status.stringValue = L(@"Describe the voice first: VoxCPM2 creates it from your words."); return; }
+    if (![OVVox modelSpec]) { OVNavigate(@"models"); return; }
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSString *text = [self.editor.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSDictionary *req = @{@"cmd": @"design", @"model": [OVVox modelSpec], @"count": @3, @"design": [OVVox design],
+                          // without a text the voices speak the language of the interface
+                          @"language": text.length || ![[OVLocale speechLanguageSetting] isEqualToString:@"auto"] ? [OVLocale speechLanguageForText:text] : [OVLocale uiLanguage],
+                          @"vox": @{@"cfg": @([d doubleForKey:@"voxCfg"]), @"steps": @([d integerForKey:@"voxSteps"])}};
+    [[OVPlayer shared] stop];
+    [OVLivePlayer.shared stop];
+    NSString *error = nil;
+    __weak typeof(self) w = self;
+    OVJob *job = [OVJobs.shared submitKind:@"design" request:req origin:@"app" onFinish:^(OVJob *j) { [w jobFinished:j]; } error:&error];
+    if (!job) { self.status.stringValue = error ?: L(@"The task could not be started."); return; }
+    [self watchJob:job];
+}
+
+/// The page follows its job: progress, the status line with the time, Stop.
+- (void)watchJob:(OVJob *)job {
     self.job = job;
     self.progress.doubleValue = 0;
     self.progress.hidden = NO;
@@ -1207,6 +1626,7 @@ static BOOL IsVowel(unichar c) {
     self.status.stringValue = job.status.length ? job.status : L(@"Starting…");
     self.status.toolTip = nil;
     [self.timer invalidate];
+    __weak typeof(self) w = self;
     self.timer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
         OVJob *j = w.job;
         if (!j.active) return;
@@ -1227,16 +1647,37 @@ static BOOL IsVowel(unichar c) {
 /// Runs after the synth kind has written the history entry (OVHistory recordJob:).
 - (void)jobFinished:(OVJob *)j {
     if (j != self.job) return;
+    NSString *designed = j.state == OVJobSucceeded ? j.result[@"designedId"] : nil;
+    if ([designed isKindOfClass:NSString.class]) [OVVox chooseCard:designed];
+    [self.vox reloadCards];
     self.job = nil;
     [self.timer invalidate];
     self.progress.doubleValue = 0;
     self.progress.hidden = YES;
     if (j.state != OVJobSucceeded) {
+        [OVLivePlayer.shared stop];
         self.status.stringValue = j.state == OVJobStopped ? L(@"Stopped") : (j.error ?: L(@"Speech failed."));
         [self refreshState];
         return;
     }
+    if ([j.kind isEqualToString:@"design"]) {
+        self.status.stringValue = L(@"Listen to the voices and choose one, then press Speak.");
+        [self refreshState];
+        return;
+    }
+    self.heardLive = [OVLivePlayer.shared finish];
     [self finishSynth:[j.result mutableCopy] ?: [NSMutableDictionary dictionary]];
+    if (self.heardLive) [self watchLiveTail];
+}
+
+/// Hides Stop when the end of a live take has sounded (or was stopped).
+- (void)watchLiveTail {
+    if (OVLivePlayer.shared.playing) {
+        __weak typeof(self) w = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [w watchLiveTail]; });
+        return;
+    }
+    [self refreshState];
 }
 
 /// Writes the copy in the chosen format next to the WAV master (and adds it to the history entry) and shows the result.
@@ -1252,7 +1693,7 @@ static BOOL IsVowel(unichar c) {
         w.lastResultPath = master;
         [w refreshVoiceHint];  // the voice may have just learned a language
         [w showBarForPath:master];
-        if ([NSUserDefaults.standardUserDefaults boolForKey:@"autoPlay"]) [[OVPlayer shared] play:master];
+        if ([NSUserDefaults.standardUserDefaults boolForKey:@"autoPlay"] && !w.heardLive) [[OVPlayer shared] play:master];
         [w.table scrollRowToVisible:0];
         [w refreshState];   // the job (and the export) are over: Speak is enabled again (2.0 left it grey until some other event)
     };
@@ -1282,14 +1723,15 @@ static BOOL IsVowel(unichar c) {
         for (NSDictionary *p in problems) [tip appendFormat:L(@"\n• “%@”\n  heard: “%@”"), p[@"text"], p[@"heard"]];
         self.status.toolTip = tip;
     }
+    if ([data[@"emotionHint"] length]) [st appendFormat:@" · %@", data[@"emotionHint"]];
     self.status.stringValue = st;
 }
 
 /// Edge: the Edge block replaces the OmniVoice controls; its status and progress go to the Result card.
 - (void)refreshEdgeLayout:(nullable NSString *)problem {
     BOOL edge = self.edge.selected;
-    self.omniBlock.hidden = edge;
-    self.improveBox.hidden = edge;
+    self.omniBlock.hidden = edge || MoreSelected();
+    self.improveBox.hidden = edge || MoreSelected();
     self.batchButton.hidden = edge;
     self.voiceHeader.hidden = edge;   // the cloned voice on top of the page: Edge picks its voice in Settings
     self.langPopup.hidden = edge;
@@ -1312,6 +1754,9 @@ static BOOL IsVowel(unichar c) {
 }
 
 - (void)stop:(id)s {
+    BOOL tail = OVLivePlayer.shared.playing && !self.job.active && !(self.edge.selected && self.edge.busy);
+    [OVLivePlayer.shared stop];
+    if (tail) { [self refreshState]; return; }   // the take is made: only its sound is cut
     if (self.edge.selected && self.edge.busy) { [self.edge stop]; return; }
     if (self.job) [OVJobs.shared stop:self.job];
     self.status.stringValue = L(@"Stopped");
@@ -1333,11 +1778,13 @@ static BOOL IsVowel(unichar c) {
     if (self.abBar.originalPath != original && ![self.abBar.originalPath isEqualToString:original]) self.abBar.originalPath = original;
     self.playerTitle.stringValue = g ? [[g.text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "]
                                      : L(@"Voice sample");
+    self.keepVoiceButton.hidden = !(g && !g.voiceId && [g.engine isEqualToString:@"voxcpm2"]);
     self.playerBar.hidden = NO;
 }
 
 - (void)playerChanged {
     OVPlayer *p = [OVPlayer shared];
+    if (p.playing) [OVLivePlayer.shared stop];   // something else is being listened to
     self.sampleButton.title = [p.currentPath isEqualToString:[self selectedVoice].referencePath] && p.playing ? L(@"Stop") : L(@"Voice sample");
     if (p.currentPath) [self showBarForPath:p.currentPath];
     else self.playerBar.hidden = self.lastResultPath == nil;
@@ -1371,16 +1818,25 @@ static BOOL IsVowel(unichar c) {
     cell.text.toolTip = g.text;
     NSString *when = [NSDateFormatter localizedStringFromDate:g.date dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterShortStyle];
     NSString *clarity = g.clarity >= 0 ? [NSString stringWithFormat:L(@" · clarity %.0f%%"), g.clarity * 100] : @"";
-    cell.meta.stringValue = [NSString stringWithFormat:@"%@ · %@ · %@%@", g.voiceName.length ? g.voiceName : @"—", OVFormatDuration(g.seconds), when, clarity];
+    cell.meta.stringValue = [NSString stringWithFormat:@"%@ · %@ · %@%@", [self voiceTitleOf:g], OVFormatDuration(g.seconds), when, clarity];
     cell.meta.toolTip = g.problems.count ? [NSString stringWithFormat:L(@"Unclear: %@"), [[g.problems valueForKey:@"text"] componentsJoinedByString:@" / "]] : nil;
     [cell setLikeness:g.likeness];
     [cell setFormat:g.formatId effects:g.originalPath != nil];
     cell.improve.enabled = self.synthButton.enabled;
+    cell.subtitles.contentTintColor = OVColor(g.subtitlesPath ? OVRoleAccent : OVRoleMuted);
+    cell.subtitles.toolTip = [g.subtitlesPath ? L(@"Subtitles are ready") : L(@"Subtitles with the time of every word") stringByAppendingString:row ? @"" : @" ⌘E"];
     OVPlayer *p = [OVPlayer shared];
     BOOL playing = ([p.currentPath isEqualToString:g.path] || (g.originalPath && [p.currentPath isEqualToString:g.originalPath])) && p.playing;
     cell.play.image = [NSImage imageWithSystemSymbolName:playing ? @"pause.fill" : @"play.fill" accessibilityDescription:nil];
     cell.play.accessibilityLabel = playing ? L(@"Pause") : L(@"Listen");
     return cell;
+}
+
+- (NSString *)voiceTitleOf:(OVGeneration *)g {
+    BOOL vox = [g.engine isEqualToString:@"voxcpm2"];
+    if (vox && !g.voiceId) return [L(@"Described voice") stringByAppendingString:@" · VoxCPM2"];
+    NSString *name = g.voiceName.length ? g.voiceName : @"—";
+    return vox ? [name stringByAppendingString:@" · VoxCPM2"] : name;
 }
 
 - (OVGeneration *)genFor:(id)sender {
@@ -1394,9 +1850,104 @@ static BOOL IsVowel(unichar c) {
     OVGeneration *g = [self genFor:s];
     if (!g) return;
     OVVoice *v = g.voiceId ? [[OVVoices shared] voiceWithId:g.voiceId] : nil;
-    if (g.voiceId && !v.ready) { self.status.stringValue = L(@"This recording’s voice was deleted or isn’t ready"); return; }
+    if (g.voiceId && !v.ready && !(([OVVox selected] || MoreSelected()) && [OVVox canUse:v])) { self.status.stringValue = L(@"This recording’s voice was deleted or isn’t ready"); return; }
     [self synthesizeText:g.text voice:v improve:YES];
 }
+- (void)subtitlesRow:(id)s {
+    OVGeneration *g = [self genFor:s];
+    __weak typeof(self) w = self;
+    if (g) [OVSubtitles showForTake:g window:self.view.window status:^(NSString *t) { w.status.stringValue = t; }];
+}
+
+- (void)moreRow:(NSButton *)b {
+    OVGeneration *g = [self genFor:b];
+    if (!g) return;
+    NSMenu *menu = [NSMenu new];
+    void (^item)(NSString *, SEL) = ^(NSString *title, SEL action) {
+        NSMenuItem *it = [menu addItemWithTitle:title action:action keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = g;
+    };
+    item(L(@"Save as…"), @selector(saveTakeItem:));
+    item(L(@"Save as voice…"), @selector(keepVoiceItem:));
+    item(L(@"Put the text back"), @selector(restoreTextItem:));
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(b.bounds) + 4) inView:b];
+}
+
+- (void)saveTakeItem:(NSMenuItem *)it { [self saveTake:it.representedObject]; }
+
+- (void)restoreTextItem:(NSMenuItem *)it {
+    OVGeneration *g = it.representedObject;
+    NSRange all = NSMakeRange(0, self.editor.string.length);
+    if (![self.editor shouldChangeTextInRange:all replacementString:g.text]) return;   // through the editor: ⌘Z brings the old text back
+    [self.editor.textStorage replaceCharactersInRange:all withString:g.text];
+    [self.editor didChangeText];
+    [self.view.window makeFirstResponder:self.editor];
+}
+
+/// Any take becomes a voice of its own: a voice VoxCPM2 invented keeps speaking only this way.
+- (void)keepVoiceItem:(NSMenuItem *)it { [self keepVoiceOf:it.representedObject]; }
+
+- (void)keepShownVoice:(id)s {
+    OVGeneration *g = self.abBar.path ? [self generationForPath:self.abBar.path] : nil;
+    if (g) [self keepVoiceOf:g];
+}
+
+- (void)keepVoiceOf:(OVGeneration *)g {
+    NSString *language = g.language.length && ![g.language isEqualToString:@"auto"] ? g.language : [OVLocale detectLanguage:g.text];
+    BOOL designed = !g.voiceId && [g.engine isEqualToString:@"voxcpm2"];
+    [self keepSound:g.path text:g.text language:language design:designed ? g.instruction : nil took:NO];
+}
+
+/// A recording and its words become a voice of the list; `design`: the description it was made from stays with it.
+- (void)keepSound:(NSString *)path text:(NSString *)text language:(NSString *)language design:(NSString *)design took:(BOOL)card {
+    NSString *name = AskName(L(@"Name of the new voice"), L(@"Save"), nil, L(@"Name"));
+    if (!name) return;
+    OVVoice *v = [[OVVoices shared] createNamed:name];
+    double seconds = 0;
+    NSError *err = nil;
+    if (!OVConvertToWav(path, v.referencePath, &seconds, &err)) {
+        [NSFileManager.defaultManager removeItemAtPath:v.folder error:nil];
+        self.status.stringValue = err.localizedDescription ?: L(@"unknown error");
+        return;
+    }
+    v.refText = text;
+    v.seconds = seconds;
+    v.language = language;
+    if (design.length) v.design = design;
+    [v save];
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setObject:v.identifier forKey:@"voice"];
+    [d setObject:@"clone" forKey:@"voxMode"];
+    [self reloadVoices];
+    self.status.stringValue = [NSString stringWithFormat:L(@"The voice “%@” is saved: it now speaks any text."), name];
+    [self makeProfileOf:v longText:!card && seconds > 20];
+}
+
+/// The voice profile OmniVoice speaks from. VoxCPM2 does without, so nothing waits for it.
+- (void)makeProfileOf:(OVVoice *)voice longText:(BOOL)longText {
+    NSDictionary *spec = [OVSettings modelSpec];
+    OVModel *asr = [OVModels shared].asrModel;
+    if (!spec || (longText && !asr)) return;
+    NSString *vid = voice.identifier, *audio = voice.referencePath;
+    NSMutableDictionary *req = [@{@"cmd": @"clone", @"model": spec, @"audio": audio, @"ref_text": longText ? @"" : voice.refText,
+                                  @"out": voice.promptPath, @"language": voice.language ?: @"auto", @"check_text": @NO} mutableCopy];
+    if (asr) req[@"asr_path"] = asr.localPath;
+    __weak typeof(self) w = self;
+    NSString *error = nil;
+    [OVJobs.shared submitKind:@"clone" request:req origin:@"app" onFinish:^(OVJob *j) {
+        OVVoice *v = [[OVVoices shared] voiceWithId:vid];
+        if (j.state != OVJobSucceeded || !v) { if (j.error.length) w.status.stringValue = j.error; return; }
+        NSString *trimmed = [j.result[@"trimmed"] isKindOfClass:NSString.class] ? j.result[@"trimmed"] : nil;
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if (trimmed.length && [fm removeItemAtPath:audio error:nil]) [fm moveItemAtPath:trimmed toPath:audio error:nil];   // its best seconds are the sample
+        if ([j.result[@"ref_text"] isKindOfClass:NSString.class]) v.refText = j.result[@"ref_text"];
+        if ([j.result[@"seconds"] doubleValue] > 0) v.seconds = [j.result[@"seconds"] doubleValue];
+        [v save];
+    } error:&error];
+    if (error) self.status.stringValue = error;
+}
+
 - (void)revealRow:(id)s {
     OVGeneration *g = [self genFor:s];
     if (g) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:g.deliveryPath]]];
@@ -1404,7 +1955,18 @@ static BOOL IsVowel(unichar c) {
 /// Dragging a row out hands over the file in the chosen format.
 - (id<NSPasteboardWriting>)tableView:(NSTableView *)t pasteboardWriterForRow:(NSInteger)row {
     NSArray<OVGeneration *> *all = [OVHistory shared].all;
-    return row >= 0 && row < (NSInteger)all.count ? [NSURL fileURLWithPath:all[row].deliveryPath] : nil;
+    return row >= 0 && row < (NSInteger)all.count ? [self dragOfTake:all[row]] : nil;
+}
+/// The file in the chosen format, under the name of its text.
+- (OVDragOut *)dragOfTake:(OVGeneration *)g {
+    NSString *path = [NSFileManager.defaultManager fileExistsAtPath:g.deliveryPath] ? g.deliveryPath : g.path;
+    return [OVDragOut dragOutFile:path text:g.text];
+}
+/// What the player under Speak shows: the result, or the dry take while "Original" is chosen. Nil for a voice sample.
+- (nullable OVDragOut *)dragOfShownTake {
+    OVGeneration *g = self.abBar.path ? [self generationForPath:self.abBar.path] : nil;
+    if (!g) return nil;
+    return self.abBar.originalSelected ? [OVDragOut dragOutFile:self.abBar.originalPath text:g.text] : [self dragOfTake:g];
 }
 - (void)deleteRow:(id)s {
     OVGeneration *g = [self genFor:s];

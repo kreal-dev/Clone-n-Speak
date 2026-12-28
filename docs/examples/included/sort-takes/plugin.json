@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "id": "sort-takes",
+  "name": "Sort takes into folders",
+  "version": "1.0",
+  "author": "Clone'n'Speak",
+  "description": "Copies your takes into folders by voice or date and names each one after its text. The originals stay.",
+  "entry": "main.py",
+  "timeout_s": 600,
+  "actions": [
+    {"id": "sort", "label": "Sort into folders", "inputs": [
+      {"name": "takes", "type": "files", "label": "Takes"},
+      {"name": "by", "type": "choice", "label": "Folders by", "choices": ["Voice", "Date"], "default": "Voice"}
+    ]}
+  ]
+}

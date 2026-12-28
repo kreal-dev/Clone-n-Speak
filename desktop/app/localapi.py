@@ -12,7 +12,7 @@ import uuid
 
 import jobs as J
 import runtime
-from store import MOODS, SOURCES, folder, read_json, support, wav_seconds, write_json
+from store import MOODS, SOURCES, folder, read_json, support, wav_seconds, write_json, without_mood_layer, add_emotion
 
 
 class LocalApi:
@@ -80,7 +80,7 @@ class LocalApi:
             return
         self.state, self.error = "starting", None
         p = self.proc = runtime.popen([runtime.python(), os.path.join(SOURCES, "cns_api.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=subprocess.PIPE, text=True, encoding="utf-8", env=dict(os.environ, CNS_API_ENGINES="1"))
+                                         stderr=subprocess.PIPE, text=True, encoding="utf-8")
         threading.Thread(target=self._read, args=(p,), daemon=True).start()
         threading.Thread(target=lambda: [self.app.log(x.rstrip()) for x in p.stderr], daemon=True).start()
         self.send(dict(self.catalog(), op="config", key_sha256=hashlib.sha256(self.key().encode()).hexdigest(), uploads_dir=self.uploads,
@@ -132,18 +132,42 @@ class LocalApi:
 
     def _submit(self, kind, q, origin):
         a = self.app
+        if kind == "design":
+            out = os.path.join(self.outputs, uuid.uuid4().hex + ".json")
+            req = a.design_request(q["description"], q.get("language") or "en", q.get("count") or 3)
+            req["out"] = out
+
+            def make(job):
+                a.ask(job, dict(req))
+                return {"path": out}
+            return self._remote(a.jobs.submit("design", q["description"], make, origin=origin, params=q), "json")
         if kind == "synthesize":
             voice, text = q.get("voice"), q["text"]
             engine = q.get("engine") or "omnivoice"
+            if q.get("appEngine") and not q.get("engine"):   # an OpenAI model name: the app's engine (Edge is online, never here)
+                engine = a.settings["engine"] if a.settings["engine"] in ("voxcpm2", "more") else "omnivoice"
             i, e, p, t, pause = MOODS.get(q.get("mood"), MOODS["neutral"])
             over = {"style": {"intonation": i, "energy": e, "pitch": p, "tone": t, "pauses": pause, "volume": 0}, "speed": q.get("speed") or 1.0}
             req = a.synth_request(text, voice, q.get("language"), engine, over)
+            req.pop("emotion", None)   # the request's mood, not the page's
+            own = None
             if voice and q.get("mood"):
-                req["voice"] = a.voices.mood_spec(voice, q["mood"]) or req["voice"]
+                own = a.voices.mood_spec(voice, q["mood"], q.get("language"), a.settings["adaptAccent"])
+                if own:   # the recording carries the mood
+                    req["voice"], req["params"]["style"] = own, without_mood_layer(req["params"]["style"], q["mood"])
+            if engine == "omnivoice" and not own:
+                add_emotion(req, q.get("mood"))
+                if req.get("emotion"):   # tags in the text were seen by synth_request
+                    a.emotion_native(req)
             if engine == "voxcpm2":
                 req["vox"] = {"mode": q.get("mode") or "clone", "instruction": q.get("instruction") or "", "mood": q.get("mood")}
                 req["params"]["style"] = {}
             name, fmt = uuid.uuid4().hex, q.get("format") or "wav"
+            if q.get("designedId") and not voice:
+                req["design"] = dict(a.design(q["designedId"]), description="", strict=True)
+                req.setdefault("vox_model", a.spec("voxcpm2"))
+            else:
+                req.pop("design", None)   # the page's chosen card belongs to the page
             req["out"] = os.path.join(self.outputs, name + ".wav")
 
             def run(job):
@@ -153,7 +177,7 @@ class LocalApi:
                     import media
                     out["path"] = media.export(req["out"], os.path.join(self.outputs, name + media.FORMATS[fmt][0]), fmt)
                 return out
-            return self._remote(a.jobs.submit("synth", text, run, origin=origin), fmt)
+            return self._remote(a.jobs.submit("synth", text, run, origin=origin, params=q), fmt)
         if kind == "clone":
             src = next((os.path.join(self.uploads, f) for f in os.listdir(self.uploads) if f.split(".")[0] == q["uploadId"]), None)
             if not src:
@@ -165,7 +189,7 @@ class LocalApi:
             if not text and not asr:
                 shutil.rmtree(a.voices.path(vid))
                 raise ValueError("send ref_text (Whisper is not installed to transcribe the sample)")
-            return self._remote(a.jobs.submit("clone", q["name"], lambda job: dict(a.clone(job, vid, text, lang, False, asr, omni), voice=vid), origin=origin), None)
+            return self._remote(a.jobs.submit("clone", q["name"], lambda job: dict(a.clone(job, vid, text, lang, False, asr, omni), voice=vid), origin=origin, params=q), None)
         if kind == "convert":
             src = next((os.path.join(self.uploads, f) for f in os.listdir(self.uploads) if f.split(".")[0] == q["uploadId"]), None)
             if not src:
@@ -179,7 +203,7 @@ class LocalApi:
             def turn(job):
                 done, _ = a.convert(job, engine, [src], model, voice, params, self.outputs)
                 return done[0]
-            return self._remote(a.jobs.submit("convert", "API", turn, origin=origin, request={"model": q.get("model")}), "wav")
+            return self._remote(a.jobs.submit("convert", "API", turn, origin=origin, request={"model": q.get("model")}, params=q), "wav")
         raise ValueError("not available")
 
     def _remote(self, job, fmt):
@@ -197,5 +221,5 @@ class LocalApi:
             s["error"] = job.error
         if job.state == "done" and fmt:
             p = job.result["path"]
-            s["output"] = {"path": p, "name": os.path.basename(p), "bytes": os.path.getsize(p), "type": {"wav": "audio/wav", "m4a": "audio/mp4", "flac": "audio/flac"}[fmt]}
+            s["output"] = {"path": p, "name": os.path.basename(p), "bytes": os.path.getsize(p), "type": {"wav": "audio/wav", "m4a": "audio/mp4", "flac": "audio/flac", "json": "application/json"}[fmt]}
         self.send({"op": "job", "job": s})

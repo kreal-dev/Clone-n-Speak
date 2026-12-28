@@ -2,6 +2,7 @@
 import collections
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -13,6 +14,24 @@ import runtime
 from store import ENGINE, SOURCES, folder, read_json, support, write_json
 
 NO_WINDOW = models.NO_WINDOW
+
+
+calling = threading.local()   # the arguments of the request being answered (actions.call)
+SECRET = re.compile("key|token|secret|password|consent|sha|cookie|authorization", re.I)
+
+
+def parameters(args):
+    """What the Details of a task may show: no secrets, nothing empty, long texts as their length."""
+    out = {}
+    for k, v in (args or {}).items():
+        if SECRET.search(k) or k.startswith("_") or v is None or v == "" or v == [] or v == {}:
+            continue
+        if isinstance(v, dict):
+            v = parameters(v)
+        elif isinstance(v, str) and len(v) > 300:
+            v = {"chars": len(v)}
+        out[k] = v
+    return out
 
 
 class Stopped(Exception):
@@ -118,7 +137,7 @@ class Job:
         self.owner, self.run, self.request, self.origin = owner, run, request, origin
         self.state, self.value, self.status, self.error, self.result = "queued", None, "", None, None
         self.created, self.started, self.finished = time.time(), None, None
-        self.lines, self.extra = collections.deque(maxlen=400), {}
+        self.lines, self.extra, self.params = collections.deque(maxlen=400), {}, {}
         self._stop, self._hooks, self._sent = threading.Event(), [], 0.0
 
     # called from the running task
@@ -155,7 +174,7 @@ class Job:
              "error": self.error, "created": self.created, "started": self.started, "finished": self.finished, "origin": self.origin,
              "request": self.request, "extra": self.extra, "result": self.result, "canRetry": self.run is not None and self.state not in ACTIVE}
         if full:
-            v["log"] = list(self.lines)
+            v["log"], v["params"] = list(self.lines), self.params
         return v
 
 
@@ -165,6 +184,7 @@ class Jobs:
     def __init__(self, emit):
         self.emit, self.items, self.lock = emit, {}, threading.RLock()
         self.queues, self.listeners = {}, []
+        self.snapshot = dict              # what voice folders were called when a task was made (Voices.snapshot)
         self.dir = folder("jobs")
         for f in sorted(os.listdir(self.dir)):
             d = read_json(os.path.join(self.dir, f), None) if f.endswith(".json") else None
@@ -175,10 +195,13 @@ class Jobs:
             j.value, j.status, j.error, j.result = d.get("progress"), d.get("status", ""), d.get("error"), d.get("result")
             j.created, j.started, j.finished = d.get("created", 0), d.get("started"), d.get("finished")
             j.lines.extend(d.get("log") or [])
+            j.params = d.get("params") or {}
             self.items[j.id] = j
 
-    def submit(self, kind, title, run, lane="engine", request=None, origin="app", then=None):
+    def submit(self, kind, title, run, lane="engine", request=None, origin="app", then=None, params=None, folders=None):
         j = Job(self, kind, title, lane, run, request, origin)
+        j.folders = self.snapshot() if folders is None else folders
+        j.params = parameters(getattr(calling, "args", None) if params is None else params)
         j.then = then
         with self.lock:
             if sum(1 for x in self.items.values() if x.state in ACTIVE) >= 200:
@@ -228,10 +251,16 @@ class Jobs:
 
     def changed(self, j, save=False):
         if save:
-            write_json(os.path.join(self.dir, "%d-%s.json" % (int(j.created), j.id)), j.view(full=True))
+            try:
+                write_json(os.path.join(self.dir, "%d-%s.json" % (int(j.created), j.id)), j.view(full=True))
+            except OSError:  # a full disk: the task is done all the same
+                traceback.print_exc()
         self.emit("job", j.view())
         for fn in self.listeners:
-            fn(j)
+            try:
+                fn(j)
+            except Exception:  # a side job that fails must not stop the lane: every later task would wait for ever
+                traceback.print_exc()
 
     def get(self, jid):
         j = self.items.get(jid)
@@ -258,7 +287,7 @@ class Jobs:
         j = self.get(jid)
         if j.run is None or j.state in ACTIVE:
             raise ValueError("This task cannot be started again.")
-        return self.submit(j.kind, j.title, j.run, j.lane, j.request, j.origin, getattr(j, "then", None))
+        return self.submit(j.kind, j.title, j.run, j.lane, j.request, j.origin, getattr(j, "then", None), j.params, j.folders)
 
     def remove(self, ids):
         with self.lock:

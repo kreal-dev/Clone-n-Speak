@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "id": "article-link",
+  "name": "Article from a link",
+  "version": "1.0",
+  "author": "Clone'n'Speak",
+  "description": "Takes the title and the text of a web article, without menus and ads, ready to be spoken.",
+  "entry": "main.py",
+  "permissions": ["network"],
+  "timeout_s": 60,
+  "actions": [
+    {"id": "article", "label": "Get the article", "inputs": [
+      {"name": "url", "type": "text", "label": "Link to the article"}
+    ]}
+  ]
+}

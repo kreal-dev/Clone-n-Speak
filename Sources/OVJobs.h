@@ -83,6 +83,8 @@ typedef id<OVJobRunner> _Nonnull (^OVJobRunnerFactory)(OVJob *job);
 @property (readonly) NSArray<OVJob *> *all;           // newest first
 @property (readonly) NSUInteger activeCount;
 @property (readonly) OVJobStore *store;
+/// Applied to every request as it is submitted (a retry too): the app points paths of renamed voice folders at them again.
+@property (nullable, copy) NSDictionary *(^prepareRequest)(NSDictionary *request);
 /// Registers a kind. Registering the same kind again replaces it (logged). onSuccess is the shared post-processing (for instance the history entry), called on main for any origin.
 - (void)registerKind:(NSString *)kind lane:(OVJobLane)lane retryable:(BOOL)retryable
                title:(NSString *(^)(NSDictionary *request))title
@@ -97,6 +99,9 @@ typedef id<OVJobRunner> _Nonnull (^OVJobRunnerFactory)(OVJob *job);
 - (nullable OVJob *)retry:(OVJob *)job error:(NSString *_Nullable *_Nullable)error;
 - (void)remove:(OVJob *)job;  - (void)clearFinished;  // finished jobs only; they delete the job folder
 - (nullable OVJob *)jobWithId:(NSString *)identifier;
+/// A queued or running job of this kind whose request "name" is `name` (letter case ignored, as in file names): what
+/// must not be deleted under it. Counts a retry from the Tasks page too.
+- (BOOL)hasActiveJobOfKind:(NSString *)kind name:(NSString *)name;
 /// For quitting: everything Stopped, work/ folders deleted. Spins the main run loop up to `timeout` seconds.
 - (void)stopAllAndWait:(NSTimeInterval)timeout;
 @end

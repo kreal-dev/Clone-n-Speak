@@ -4,70 +4,26 @@
 #import "OVRuntime.h"
 #import "OVModels.h"
 #import "OVPaths.h"
-#import <AVFAudio/AVFAudio.h>
+#import "OVNativeAccent.h"
+#import "OVNetwork.h"
+#import "OVStore.h"
 
 NSNotificationName const OVNavigateNotification = @"OVNavigate";
-NSNotificationName const OVPlayerDidChangeNotification = @"OVPlayerDidChange";
 
 void OVNavigate(NSString *page) {
     [NSNotificationCenter.defaultCenter postNotificationName:OVNavigateNotification object:page];
 }
 
+NSNotificationName const OVOpenTextNotification = @"OVOpenText";
+void OVOpenInSpeech(NSString *text) {
+    [NSNotificationCenter.defaultCenter postNotificationName:OVOpenTextNotification object:text];   // a page that exists takes it
+    [NSUserDefaults.standardUserDefaults setObject:text forKey:@"draftText"];                         // a new one reads it on load
+    OVNavigate(@"synth");
+}
+
 BOOL OVEverythingReady(void) {
     return [OVRuntime shared].state == OVRuntimeReady && [OVModels shared].ttsModel != nil;
 }
-
-#pragma mark - Player
-
-@interface OVPlayer () <AVAudioPlayerDelegate>
-@property (nullable) AVAudioPlayer *player;
-@property (readwrite, nullable) NSString *currentPath;
-@end
-
-@implementation OVPlayer
-+ (instancetype)shared {
-    static OVPlayer *s;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ s = [OVPlayer new]; });
-    return s;
-}
-- (void)changed { [NSNotificationCenter.defaultCenter postNotificationName:OVPlayerDidChangeNotification object:self]; }
-- (void)toggle:(NSString *)path {
-    if ([self.currentPath isEqualToString:path]) [self pauseOrResume];
-    else [self play:path];
-}
-- (BOOL)playing { return self.player.playing; }
-- (NSTimeInterval)currentTime { return self.player.currentTime; }
-- (NSTimeInterval)duration { return self.player.duration; }
-- (void)pauseOrResume {
-    if (!self.player) return;
-    if (self.player.playing) [self.player pause]; else [self.player play];
-    [self changed];
-}
-- (void)seek:(NSTimeInterval)t {
-    self.player.currentTime = MAX(0, MIN(t, self.player.duration));
-    [self changed];
-}
-- (void)play:(NSString *)path {
-    [self.player stop];
-    self.player = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:path] error:nil];
-    self.player.delegate = self;
-    self.currentPath = [self.player play] ? path : nil;
-    [self changed];
-}
-- (void)stop {
-    [self.player stop];
-    self.player = nil;
-    self.currentPath = nil;
-    [self changed];
-}
-- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)p successfully:(BOOL)ok {
-    if (p != self.player) return;
-    self.player = nil;
-    self.currentPath = nil;
-    [self changed];
-}
-@end
 
 #pragma mark - Step row
 
@@ -195,7 +151,8 @@ BOOL OVEverythingReady(void) {
 #pragma mark - Setup page
 
 @interface OVSetupPage ()
-@property OVStepView *engineStep, *modelStep, *asrStep;
+@property OVStepView *engineStep, *modelStep, *accentStep, *asrStep, *voxStep;
+@property BOOL newUser, accentStarted, accentChosen;   // Seed-VC is fetched by itself only while the app is being set up, once
 @property NSButton *startButton;
 @property NSTextView *logView;
 @property OVBoxView *dot;
@@ -211,7 +168,9 @@ BOOL OVEverythingReady(void) {
 
     self.engineStep = [OVStepView stepWithNumber:1 title:L(@"OmniVoice engine (Python + Apple MLX)")];
     self.modelStep = [OVStepView stepWithNumber:2 title:L(@"Speech synthesis model")];
-    self.asrStep = [OVStepView stepWithNumber:3 title:L(@"Speech recognition")];
+    self.accentStep = [OVStepView stepWithNumber:3 title:L(@"Speak other languages without an accent")];
+    self.asrStep = [OVStepView stepWithNumber:4 title:L(@"Speech recognition")];
+    self.voxStep = [OVStepView stepWithNumber:5 title:L(@"VoxCPM2 · second engine")];
 
     self.dot = [OVBoxView boxWithFill:OVColor(OVRoleText) border:nil radius:4];
     self.dot.translatesAutoresizingMaskIntoConstraints = NO;
@@ -221,10 +180,10 @@ BOOL OVEverythingReady(void) {
     NSStackView *head = OVHStack(@[self.dot, self.overallTitle, OVSpacer(), self.overallCount], 8);
     self.overallBar = OVProgressBar();
     self.keepOpen = OVWrapLabel(L(@"Keep the app open. This may take a few minutes, depending on your connection and computer."), 13, OVColor(OVRoleMuted));
-    NSStackView *inner = OVVStack(@[head, self.overallBar, self.engineStep, self.modelStep, self.asrStep, self.keepOpen], 8);
+    NSStackView *inner = OVVStack(@[head, self.overallBar, self.engineStep, self.modelStep, self.accentStep, self.asrStep, self.voxStep, self.keepOpen], 8);
     [inner setCustomSpacing:12 afterView:head];
     [inner setCustomSpacing:12 afterView:self.overallBar];
-    [inner setCustomSpacing:12 afterView:self.asrStep];
+    [inner setCustomSpacing:12 afterView:self.voxStep];
     OVFillWidth(inner.arrangedSubviews, inner);
     NSView *card = OVCard(inner, 20);
 
@@ -246,7 +205,7 @@ BOOL OVEverythingReady(void) {
     [holder addSubview:column];
     column.translatesAutoresizingMaskIntoConstraints = NO;
     NSLayoutConstraint *fill = [column.widthAnchor constraintEqualToAnchor:holder.widthAnchor];
-    fill.priority = NSLayoutPriorityDefaultHigh;
+    fill.priority = NSLayoutPriorityWindowSizeStayPut - 10;   // weaker than the window: the column must not hold it narrow
     [NSLayoutConstraint activateConstraints:@[
         [column.widthAnchor constraintLessThanOrEqualToConstant:584], fill,
         [column.centerXAnchor constraintEqualToAnchor:holder.centerXAnchor],
@@ -259,6 +218,9 @@ BOOL OVEverythingReady(void) {
     [nc addObserver:self selector:@selector(refresh) name:OVRuntimeDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(refresh) name:OVModelsDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(logLine:) name:OVLogBufferNotification object:nil];
+    [nc addObserver:self selector:@selector(refresh) name:OVNativeAccentDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(refresh) name:OVNetworkModeDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(accentChoiceChanged) name:NSUserDefaultsDidChangeNotification object:nil];
     [self refresh];
 }
 
@@ -322,7 +284,9 @@ BOOL OVEverythingReady(void) {
     }
 
     [self refreshModelStep:self.modelStep kind:OVModelTTS];
+    [self refreshAccentStep];
     [self refreshModelStep:self.asrStep kind:OVModelASR];
+    [self refreshModelStep:self.voxStep kind:OVModelVox];
     self.startButton.enabled = OVEverythingReady();
     [self refreshOverall];
 }
@@ -334,7 +298,7 @@ BOOL OVEverythingReady(void) {
     int done = 0;
     double extra = 0;
     BOOL working = NO, failed = NO;
-    for (OVStepView *s in @[self.engineStep, self.modelStep, self.asrStep]) {
+    for (OVStepView *s in @[self.engineStep, self.modelStep, self.accentStep, self.asrStep, self.voxStep]) {
         BOOL req = [required containsObject:s];
         if (req && [s.state isEqualToString:@"done"]) done++;
         if (req && !s.bar.hidden && !s.bar.indeterminate) extra = MAX(extra, s.bar.doubleValue);
@@ -354,9 +318,56 @@ BOOL OVEverythingReady(void) {
     self.keepOpen.hidden = !working;
 }
 
+- (void)accentChoiceChanged {
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"setupAccent"] != self.accentChosen) [self refresh];
+}
+
+/// Seed-VC, part of a new user's setup unless unticked. Someone already set up only sees it here; nothing starts by itself.
+- (void)refreshAccentStep {
+    OVNativeAccent *a = [OVNativeAccent shared];
+    OVRuntimeState st = [OVRuntime shared].state;
+    OVModels *mm = [OVModels shared];
+    if (st != OVRuntimeUnknown && st != OVRuntimeChecking
+        && OVSetupIsNewUser(st != OVRuntimeReady, mm.ttsModel || mm.voxModel, OVVoices.shared.all.count, OVHistory.shared.all.count)) self.newUser = YES;
+    self.accentChosen = [NSUserDefaults.standardUserDefaults boolForKey:@"setupAccent"];
+    BOOL offline = [OVNetwork decisionFor:OVNetModelDownload] == OVNetBlockedOffline;
+    if (self.newUser && !self.accentStarted && self.accentChosen && st == OVRuntimeReady && !offline && !a.installed && !a.installing && !a.error
+        && [NSUserDefaults.standardUserDefaults boolForKey:@"autoSetup"]) {
+        self.accentStarted = YES;   // before install: it posts a change, which refreshes this page again
+        [a install];
+        return;
+    }
+    OVStepView *s = self.accentStep;
+    s.bar.hidden = YES;
+    NSString *what = L(@"Your voice speaks other languages the way native speakers do. 2.7 GB, downloaded once.");
+    if (a.installing) {
+        [s setState:@"busy"];
+        [s setDetail:[NSString stringWithFormat:L(@"Downloading: %.0f%% · %@"), a.progress * 100, a.step] path:nil];
+        s.bar.hidden = NO;
+        s.bar.indeterminate = NO;
+        s.bar.doubleValue = a.progress;
+        [s setButtons:@[]];
+    } else if (a.installed) {
+        [s setState:@"done"];
+        [s setDetail:L(@"Installed. Nothing to set up.") path:nil];
+        [s setButtons:@[]];
+    } else {
+        [s setState:a.error ? @"error" : @"optional"];
+        if (offline) what = [what stringByAppendingFormat:@"\n%@", L(@"Offline mode is on. Turn it off in Settings to download it.")];
+        else if (a.error) what = [what stringByAppendingFormat:@"\n%@", [NSString stringWithFormat:L(@"Couldn’t download: %@"), a.error]];
+        [s setDetail:what path:nil];
+        NSMutableArray *buttons = [NSMutableArray array];
+        if (self.newUser) [buttons addObject:OVCheckbox(L(@"Include in the setup"), @"setupAccent")];
+        if (st == OVRuntimeReady && !offline) [buttons addObject:OVGhostButton(L(@"Download (2.7 GB)"), nil, self, @selector(downloadAccent:))];
+        [s setButtons:buttons];
+    }
+}
+
+- (void)downloadAccent:(id)sender { [[OVNativeAccent shared] install]; }
+
 - (void)refreshModelStep:(OVStepView *)s kind:(OVModelKind)kind {
     OVModels *mm = [OVModels shared];
-    OVModel *sel = kind == OVModelTTS ? mm.ttsModel : mm.asrModel;
+    OVModel *sel = kind == OVModelTTS ? mm.ttsModel : kind == OVModelVox ? mm.voxModel : mm.asrModel;
     OVModel *downloading = nil;
     for (OVModel *m in [mm modelsOfKind:kind]) if (m.downloading) downloading = m;
     OVModel *rec = nil;
@@ -382,10 +393,11 @@ BOOL OVEverythingReady(void) {
     } else {
         NSString *err = nil;
         for (OVModel *m in [mm modelsOfKind:kind]) if (m.error) err = m.error;
-        [s setState:err ? @"error" : kind == OVModelASR ? @"optional" : @"pending"];
+        [s setState:err ? @"error" : kind == OVModelTTS ? @"pending" : @"optional"];
         NSString *what = kind == OVModelTTS
             ? [NSString stringWithFormat:L(@"The model isn’t in the Hugging Face cache (%@) — the app will download it there."),
                [[OVModels hubCache] stringByAbbreviatingWithTildeInPath]]
+            : kind == OVModelVox ? L(@"Optional: invents a voice from your description, follows instructions such as “whispering, slowly”, learns a voice from your recordings.")
             : L(@"Whisper fills in the sample text when cloning and checks clarity in Auto-improve mode. "
               @"If you skip it, it downloads automatically when first needed.");
         NSString *gone = [OVModels hubCacheWarning];

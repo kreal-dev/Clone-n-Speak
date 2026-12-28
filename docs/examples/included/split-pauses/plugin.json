@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "id": "split-pauses",
+  "name": "Split by pauses",
+  "version": "1.0",
+  "author": "Clone'n'Speak",
+  "description": "Cuts a long recording into phrases at the pauses. The sound itself is not changed.",
+  "entry": "main.py",
+  "timeout_s": 600,
+  "actions": [
+    {"id": "split", "label": "Split by pauses", "inputs": [
+      {"name": "audio", "type": "audio", "label": "Recording (WAV)"},
+      {"name": "pause_s", "type": "number", "label": "Shortest pause (seconds)", "min": 0.2, "max": 3, "default": 0.5}
+    ]}
+  ]
+}

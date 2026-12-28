@@ -14,7 +14,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS = sorted(glob.glob(os.path.join(ROOT, "tests", "objc", "*_test.m")))
 FRAMEWORKS = ["Foundation", "Cocoa", "AVFoundation", "AVFAudio", "CoreMedia", "CoreVideo", "AudioToolbox", "CoreAudio",
-              "UniformTypeIdentifiers", "NaturalLanguage", "QuartzCore", "Security"]
+              "UniformTypeIdentifiers", "NaturalLanguage", "QuartzCore", "Security", "MediaPlayer", "UserNotifications"]
 
 
 def deps_of(path):
@@ -42,7 +42,8 @@ class ObjCTests(unittest.TestCase):
                     self.assertEqual(b.returncode, 0, b.stderr)
                     if os.path.exists(themes):
                         shutil.copy(themes, os.path.join(tmp, "themes.json"))
-                    r = subprocess.run([exe], capture_output=True, text=True, timeout=300, cwd=ROOT)
+                    r = subprocess.run([exe], capture_output=True, text=True, timeout=300, cwd=ROOT,
+                                       env=dict(os.environ, OV_DATA_DIR=os.environ.get("OV_DATA_DIR") or os.path.join(tmp, "data")))
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 

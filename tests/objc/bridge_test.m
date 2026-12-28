@@ -1,4 +1,4 @@
-// deps: OVBridge.m OVAPI.m OVAPICore.m OVKeychain.m OVJobs.m OVJobStore.m OVStore.m OVModels.m OVRuntime.m OVExport.m OVPaths.m OVLocale.m OVPrivacyCatalog.m OVNetwork.m OVWorker.m OVDownloader.m OVMemory.m
+// deps: OVBridge.m OVAPI.m OVAPICore.m OVKeychain.m OVJobs.m OVJobStore.m OVStore.m OVModels.m OVRuntime.m OVExport.m OVPaths.m OVLocale.m OVPrivacyCatalog.m OVNetwork.m OVWorker.m OVDownloader.m OVMemory.m OVVox.m OVNativeAccent.m OVDesign.m OVTheme.m OVUI.m
 // Bridge: tunnel address parsing, SHA-256, helper integrity (a wrong hash deletes the download), the devices file
 // (hashes only), no autostart. Starting a real tunnel needs the network and is checked by hand.
 #import <Foundation/Foundation.h>

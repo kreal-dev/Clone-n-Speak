@@ -8,8 +8,10 @@
 #import "OVLocale.h"
 #import "OVNativeAccent.h"
 #import "OVProModelsCards.h"
+#import "OVVoxTraining.h"
+#import "OVVoiceCatalog.h"
 
-static NSString *const kNoLoRA = @"__none__";
+static NSString *const kNoLoRA = @"__none__", *const kNoVoxLoRA = @"__none_vox__";
 
 /// Model details are stored in English ("A · B"); translate each part for display.
 /// Unknown text (e.g. user-provided) comes back unchanged from L().
@@ -27,6 +29,50 @@ static NSString *DetailsText(NSString *details) {
     return [parts componentsJoinedByString:@" · "];
 }
 
+static NSString *DiskText(OVModel *m) {
+    return [NSString stringWithFormat:L(@"The model is on disk %@, which isn’t connected"), m.missingVolume];
+}
+
+/// "43 languages"; Russian has three forms.
+static NSString *LanguageCount(long n) {
+    if (![[OVLocale uiLanguage] isEqualToString:@"ru"]) return [NSString stringWithFormat:L(@"%ld languages"), n];
+    if (n % 10 == 1 && n % 100 != 11) return [NSString stringWithFormat:L(@"%ld language"), n];
+    if (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14)) return [NSString stringWithFormat:L(@"%ld languages (2–4)"), n];
+    return [NSString stringWithFormat:L(@"%ld languages"), n];
+}
+
+/// The button "43 languages ▾": the names in the interface language, the language of the text on top.
+static NSButton *LanguagesButton(NSDictionary *entry) {
+    long more = [entry[@"moreLanguages"] integerValue];
+    NSButton *b = OVSmallPill(OVGhostButton(LanguageCount((long)[entry[@"languages"] count] + more), nil, nil, nil));
+    return OVMenuButton(b, [NSMenu new], ^(NSMenu *menu) {
+        [menu removeAllItems];
+        NSString *text = [NSUserDefaults.standardUserDefaults stringForKey:@"draftText"];
+        NSString *language = text.length ? [OVLocale speechLanguageForText:text] : nil;
+        for (NSString *name in [OVCatalog languageNamesOf:entry textLanguage:language nameOf:^NSString *(NSString *code) {
+                 return [OVLocale nameForLanguage:code]; }])
+            [menu addItemWithTitle:name action:nil keyEquivalent:@""];
+        if (more) [menu addItemWithTitle:[NSString stringWithFormat:L(@"and %ld more"), more] action:nil keyEquivalent:@""].enabled = NO;
+    });
+}
+
+/// What the catalog says about a model: abilities, licence, memory, who tried it, the languages.
+static NSArray<NSView *> *CatalogFacts(NSDictionary *entry) {
+    NSMutableArray *facts = [NSMutableArray array];
+    NSArray *does = entry[@"does"];
+    for (NSArray *d in @[@[@"clone", L(@"Clones")], @[@"emotion", L(@"Emotions")], @[@"design", L(@"Voice from a description")]])
+        if ([does containsObject:d[0]]) [facts addObject:OVCompactBadge(d[1], OVRoleAccent)];
+    if ([entry[@"commercial"] isEqual:@NO]) [facts addObject:OVCompactBadge(L(@"personal use only"), OVRoleWarn)];
+    else [facts addObject:OVCompactBadge([entry[@"license"] isEqual:@"not stated"] ? L(@"licence not stated") : entry[@"license"], OVRoleMuted)];
+    double need = [entry[@"ram"] doubleValue], have = NSProcessInfo.processInfo.physicalMemory / 1073741824.0;
+    [facts addObject:need <= have ? OVCompactBadge(L(@"enough memory"), OVRoleOK)
+                                  : OVCompactBadge([NSString stringWithFormat:L(@"needs %.0f GB"), need], OVRoleWarn)];
+    BOOL tried = [entry[@"checked"] isEqual:@YES];
+    [facts addObject:OVCompactBadge(tried ? L(@"Tried by us") : L(@"Not tried by us yet"), tried ? OVRoleOK : OVRoleMuted)];
+    [facts addObject:LanguagesButton(entry)];
+    return facts;
+}
+
 /// Card row for one model; rebuilt in place on every models change.
 @interface OVModelRow : OVBoxView
 @property (weak) id target;
@@ -36,13 +82,24 @@ static NSString *DetailsText(NSString *details) {
 @property NSProgressIndicator *bar;
 @property NSStackView *buttons, *titleRow;
 @property (nonatomic) NSView *statusBadge;
+@property OVFlowRow *facts;             // of a catalog model
+@property NSArray<NSView *> *factViews;
+@property NSButton *elsewhere;          // "Download to another folder…"
 @end
 
+/// An adapter made on the Training page: a VoxCPM2 LoRA whose folder is inside the training folder.
+static BOOL TrainedHere(OVModel *m) {
+    if (m.kind != OVModelVoxLoRA || ![m.repo hasPrefix:@"/"]) return NO;
+    NSString *root = [[OVPaths voxTraining].stringByResolvingSymlinksInPath stringByAppendingString:@"/"];
+    return [m.repo.stringByResolvingSymlinksInPath hasPrefix:root];
+}
+
 @implementation OVModelRow
-+ (instancetype)rowFor:(OVModel *)m target:(id)t {
++ (instancetype)rowFor:(OVModel *)m target:(id)t { return [self rowFor:m none:kNoLoRA target:t]; }
++ (instancetype)rowFor:(OVModel *)m none:(NSString *)none target:(id)t {
     OVModelRow *r = [OVModelRow boxWithFill:OVColor(OVRoleField) border:OVColor(OVRoleBorder) radius:10];
     r.target = t;
-    r.repo = m ? m.repo : kNoLoRA;
+    r.repo = m ? m.repo : none;
     r.radio = OVRadioButton(@"", t, @selector(useModel:));
     r.radio.identifier = r.repo;
     r.radio.toolTip = L(@"Use");
@@ -57,11 +114,26 @@ static NSString *DetailsText(NSString *details) {
     r.titleRow = OVHStack(@[], 8);   // badges and the download count, under the title
     if (m.recommended) [r.titleRow addArrangedSubview:OVBadge(L(@"recommended"), OVRoleAccent)];
     if (m.ukrainian && !m.recommended) [r.titleRow addArrangedSubview:OVBadge(@"UA", OVRoleWarn)];
+    if (m && TrainedHere(m)) [r.titleRow addArrangedSubview:OVBadge(L(@"trained here"), OVRoleAccent)];
     if (m.catalog && m.downloads)
         [r.titleRow addArrangedSubview:OVLabel([NSString stringWithFormat:@"↓ %ld", (long)m.downloads], 12, NSFontWeightRegular, OVColor(OVRoleMuted))];
     [r.titleRow addArrangedSubview:OVSpacer()];
-    NSStackView *body = OVVStack(m ? @[r.title, r.titleRow, r.details, r.meta, r.bar] : @[r.title, r.details, r.meta, r.bar], 4);
-    OVFillWidth(m ? @[r.title, r.titleRow, r.details, r.meta, r.bar] : @[r.title, r.details, r.meta, r.bar], body);
+    NSMutableArray *lines = [(m ? @[r.title, r.titleRow, r.details, r.meta, r.bar] : @[r.title, r.details, r.meta, r.bar]) mutableCopy];
+    NSDictionary *entry = m.catalogId ? [OVCatalog modelWithId:m.catalogId] : nil;
+    if (entry) {
+        r.facts = [OVFlowRow new];
+        r.factViews = CatalogFacts(entry);
+        r.elsewhere = OVSmallPill(OVGhostButton(L(@"Download to another folder…"), @"folder.badge.plus", t, @selector(downloadElsewhere:)));
+        r.elsewhere.identifier = r.repo;
+        NSMutableArray *about = [NSMutableArray arrayWithObject:r.facts];
+        if (m.kind == OVModelMore) r.details.hidden = YES;   // its short description is the line "strong" below
+        NSTextField *strong = OVWrapLabel(L(entry[@"strong"]), 13, nil), *weak = OVWrapLabel(L(entry[@"weak"]), 13, OVColor(OVRoleMuted));
+        [about addObject:strong];
+        [about addObject:weak];
+        [lines insertObjects:about atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(3, about.count)]];
+    }
+    NSStackView *body = OVVStack(lines, 4);
+    OVFillWidth(lines, body);
     r.titleRow.hidden = r.titleRow.arrangedSubviews.count <= 1;
     NSStackView *inner = OVHStack(@[], 12);
     inner.alignment = NSLayoutAttributeTop;
@@ -107,16 +179,16 @@ static NSString *DetailsText(NSString *details) {
     OVModels *mm = [OVModels shared];
     for (NSView *v in self.buttons.arrangedSubviews.copy) [v removeFromSuperview];
     if (!m) { // "no LoRA" row
-        BOOL on = !mm.loraSelection;
+        BOOL on = ![mm loraSelectionOfKind:[self.repo isEqualToString:kNoVoxLoRA] ? OVModelVoxLoRA : OVModelLoRA];
         self.radio.state = on ? NSControlStateValueOn : NSControlStateValueOff;
         self.meta.hidden = YES;
         self.bar.hidden = YES;
         [self setSelected:on];
         return;
     }
-    OVModel *selected = m.kind == OVModelTTS ? mm.ttsModel : m.kind == OVModelASR ? mm.asrModel : mm.loraSelection;
+    OVModel *selected = m.kind == OVModelMore ? (mm.moreModel ?: mm.moreSelection) : m.kind == OVModelTTS ? mm.ttsModel : m.kind == OVModelASR ? mm.asrModel : m.kind == OVModelVox ? mm.voxModel : [mm loraSelectionOfKind:m.kind];
     self.radio.state = selected == m ? NSControlStateValueOn : NSControlStateValueOff;
-    self.radio.enabled = m.installed || m.kind == OVModelLoRA; // a LoRA can be picked before it's downloaded
+    self.radio.enabled = m.installed || m.kind == OVModelLoRA || m.kind == OVModelVoxLoRA; // a LoRA can be picked before it's downloaded
     [self setSelected:!m.catalog && selected == m];
     long long size = m.total > 0 ? m.total : m.approxBytes;
     NSString *sizeText = size > 0 ? OVFormatBytes(size) : @"";
@@ -129,6 +201,10 @@ static NSString *DetailsText(NSString *details) {
         self.meta.stringValue = [NSString stringWithFormat:@"%@%@", where, sizeText.length ? [@" · " stringByAppendingString:sizeText] : @""];
         self.meta.textColor = OVColor(OVRoleMuted);
         self.statusBadge = OVBadge(L(@"Installed"), OVRoleOK);
+    } else if (m.missingVolume) {
+        self.meta.stringValue = DiskText(m);
+        self.meta.textColor = OVColor(OVRoleWarn);
+        self.statusBadge = nil;
     } else if (m.error) {
         self.meta.stringValue = [NSString stringWithFormat:L(@"%@ · Error: %@"), where, m.error];
         self.meta.textColor = OVColor(OVRoleErr);
@@ -144,12 +220,13 @@ static NSString *DetailsText(NSString *details) {
     NSMutableArray *bs = [NSMutableArray array];
     if (m.downloading) [bs addObject:[self btn:OVSmallPill(OVGhostButton(L(@"Pause"), nil, self.target, @selector(cancelModel:)))]];
     else if (m.catalog && m.kind == OVModelLoRA) [bs addObject:[self btn:OVSmallPill(OVGhostButton(L(@"Use"), nil, self.target, @selector(useCatalogLoRA:)))]];
-    else if (!m.installed && ![m.repo hasPrefix:@"/"]) {
+    else if (!m.installed && !m.missingVolume && ![m.repo hasPrefix:@"/"]) {
         if (m.error) [bs addObject:[self btn:OVSmallPill(OVGhostButton(L(@"Continue"), nil, self.target, @selector(downloadModel:)))]];
         else [bs addObject:[self btn:OVSmallPill(OVPrimaryButton(L(@"Download"), self.target, @selector(downloadModel:)))]];
     } else if (m.installed) {
         [bs addObject:[self icon:@"folder" tip:L(@"Show in Finder") sel:@selector(revealModel:)]];
         if (![m.repo hasPrefix:@"/"]) [bs addObject:[self icon:@"trash" tip:L(@"Delete from Hugging Face cache") sel:@selector(deleteModel:)]];
+        else if (TrainedHere(m)) [bs addObject:[self icon:@"trash" tip:L(@"Delete") sel:@selector(deleteTrained:)]];
     }
     if (![m.repo hasPrefix:@"/"]) [bs addObject:[self icon:@"safari" tip:L(@"Open on Hugging Face") sel:@selector(openPage:)]];
     if (m.custom && !m.downloading) [bs addObject:[self icon:@"xmark.circle" tip:L(@"Remove from list") sel:@selector(forgetModel:)]];
@@ -157,10 +234,15 @@ static NSString *DetailsText(NSString *details) {
         [v setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
         [self.buttons addArrangedSubview:v];
     }
+    BOOL elsewhere = !m.installed && !m.downloading;
+    if (self.facts) [self.facts setItems:elsewhere ? [self.factViews arrayByAddingObject:self.elsewhere] : self.factViews];
+    if (!elsewhere) [self.elsewhere removeFromSuperview];
 }
 @end
 
 @interface OVModelsPage ()
+@property NSStackView *voxList, *voxLoraList;   // VoxCPM2 and its adapters
+@property NSStackView *moreList;                 // the other models of the catalog
 @property NSStackView *ttsList, *loraList, *asrList, *catalogList;
 @property NSMutableDictionary<NSString *, OVModelRow *> *rows;
 @property OVSegmented *catalogKind, *tabs;
@@ -183,7 +265,10 @@ static NSString *DetailsText(NSString *details) {
     self.cacheLabel = OVWrapLabel(@"", 13, nil);
     self.ttsList = OVVStack(@[], 8);
     self.loraList = OVVStack(@[], 8);
+    self.voxList = OVVStack(@[], 8);
+    self.voxLoraList = OVVStack(@[], 8);
     self.asrList = OVVStack(@[], 8);
+    self.moreList = OVVStack(@[], 8);
     self.tabs = [OVSegmented segmentedWithItems:@[@[L(@"Library"), @"shippingbox"], @[L(@"Catalog"), @"square.grid.2x2"],
                                                   @[L(@"Add model"), @"plus.circle"]]];
     self.tabs.selectedIndex = 0;
@@ -197,14 +282,15 @@ static NSString *DetailsText(NSString *details) {
     NSTextField *loraHint = OVWrapLabel(L(@"Applied on top of the speech synthesis model. The selected adapter is downloaded automatically."), 13, nil);
     NSView *ttsCard = OVStepCard(0, @"cpu", L(@"Speech synthesis model"), nil, self.ttsList);
     NSView *loraCard = OVStepCard(0, @"puzzlepiece", L(@"LoRA adapter"), loraHint.stringValue, self.loraList);
+    NSView *voxCard = OVStepCard(0, @"sparkles", L(@"VoxCPM2 · second engine"), nil, self.voxList);
+    NSView *voxLoraCard = OVStepCard(0, @"puzzlepiece", L(@"LoRA for VoxCPM2"), L(@"A LoRA teaches VoxCPM2 one voice or manner. Train your own on the Training page."), self.voxLoraList);
+    NSView *moreCard = OVStepCard(0, @"square.stack.3d.up", L(@"More speech models"), L(@"Each knows its own languages. Choose one here or on the Speech page."), self.moreList);
     NSView *asrCard = OVStepCard(0, @"waveform.badge.mic", L(@"Speech recognition"), nil, self.asrList);
 
     // native accent (optional download)
-    NSTextField *accentDetails = OVWrapLabel(L(@"For pronunciation training without an accent: a native speaker (the model’s own voice or "
-                                               @"another voice of yours) reads the learning phrases and Seed-VC gives the reading your voice, "
-                                               @"so the trained voice speaks without your accent. About 2.7 GB (PyTorch, Seed-VC and its "
-                                               @"models) in the app’s folder. Seed-VC (GPL-3.0) is downloaded from its authors and runs as "
-                                               @"a separate program."), 13, nil);
+    NSTextField *accentDetails = OVWrapLabel(L(@"Speaks other languages without your accent: a native speaker reads the text and Seed-VC "
+                                               @"puts your voice on the reading. About 2.7 GB (PyTorch, Seed-VC and its models) in the app’s "
+                                               @"folder. Seed-VC (GPL-3.0) is downloaded from its authors and runs as a separate program."), 13, nil);
     self.accentMeta = OVWrapLabel(@"", 12, nil);
     self.accentBar = OVProgressBar();
     self.accentButtons = OVHStack(@[], 6);
@@ -219,8 +305,9 @@ static NSString *DetailsText(NSString *details) {
     NSButton *rescan = OVGhostButton(L(@"Rescan cache"), @"arrow.clockwise", self, @selector(rescan:));
     NSButton *openCache = OVGhostButton(L(@"Open cache in Finder"), @"folder", self, @selector(openCache:));
     NSStackView *cacheRow = OVHStack(@[rescan, openCache], 10);
-    NSStackView *library = OVVStack(@[ttsCard, loraCard, asrCard, accentCard, cacheRow], 16);
-    OVFillWidth(@[ttsCard, loraCard, asrCard, accentCard], library);
+    moreCard.hidden = [OVCatalog entries].count == 0;
+    NSStackView *library = OVVStack(@[ttsCard, loraCard, voxCard, voxLoraCard, moreCard, asrCard, accentCard, cacheRow], 16);
+    OVFillWidth(@[ttsCard, loraCard, voxCard, voxLoraCard, moreCard, asrCard, accentCard], library);
 
     // Catalog
     self.catalogKind = [OVSegmented segmentedWithItems:@[@[L(@"LoRA adapters"), @""], @[L(@"Fine-tuned models"), @""]]];
@@ -240,7 +327,7 @@ static NSString *DetailsText(NSString *details) {
     self.repoField = OVField(L(@"author/model, huggingface.co/… link, or folder"));
     self.repoField.accessibilityLabel = L(@"Add your own model or LoRA");
     self.kindPopup = [OVPopup popup];
-    [self.kindPopup addItemsWithTitles:@[L(@"LoRA adapter"), L(@"Speech synthesis model"), L(@"Speech recognition (Whisper)")]];
+    [self.kindPopup addItemsWithTitles:@[L(@"LoRA adapter"), L(@"Speech synthesis model"), L(@"Speech recognition (Whisper)"), L(@"VoxCPM2 model"), L(@"LoRA for VoxCPM2")]];
     NSButton *add = OVPrimaryButton(L(@"Add"), self, @selector(addCustom:));
     NSButton *folder = OVGhostButton(L(@"Folder…"), @"folder", self, @selector(chooseFolder:));
     self.addStatus = OVWrapLabel(L(@"Your own LoRA (for example, one trained on a rented GPU) can be loaded straight from a folder "
@@ -311,7 +398,7 @@ static NSString *DetailsText(NSString *details) {
     if (a.installing) {
         self.accentMeta.stringValue = [NSString stringWithFormat:@"%.0f%% · %@", a.progress * 100, a.step];
     } else if (a.installed) {
-        self.accentMeta.stringValue = [NSString stringWithFormat:L(@"%@ · used by Train… next to the voice on the Speech page"),
+        self.accentMeta.stringValue = [NSString stringWithFormat:L(@"%@ · used by itself when you speak"),
                                        [[OVPaths accent] stringByAbbreviatingWithTildeInPath]];
         [self.accentButtons addArrangedSubview:OVBadge(L(@"Installed"), OVRoleOK)];
         NSButton *rm = OVIconButton(@"trash", L(@"Delete"), self, @selector(removeAccent:));
@@ -345,7 +432,15 @@ static NSString *DetailsText(NSString *details) {
 }
 
 - (NSStackView *)listFor:(OVModel *)m {
-    return m.kind == OVModelTTS ? self.ttsList : m.kind == OVModelLoRA ? self.loraList : self.asrList;
+    switch (m.kind) {
+        case OVModelTTS: return self.ttsList;
+        case OVModelLoRA: return self.loraList;
+        case OVModelVox: return self.voxList;
+        case OVModelVoxLoRA: return self.voxLoraList;
+        case OVModelMore: return self.moreList;
+        case OVModelASR: break;
+    }
+    return self.asrList;
 }
 
 - (void)place:(OVModelRow *)row in:(NSStackView *)list {
@@ -379,12 +474,15 @@ static NSString *DetailsText(NSString *details) {
     NSString *signature = [sig componentsJoinedByString:@"|"];
     if (![signature isEqualToString:self.layoutSignature]) {
         self.layoutSignature = signature;
-        for (NSStackView *l in @[self.ttsList, self.loraList, self.asrList, self.catalogList])
+        for (NSStackView *l in @[self.ttsList, self.loraList, self.voxList, self.voxLoraList, self.asrList, self.moreList, self.catalogList])
             for (NSView *v in l.arrangedSubviews.copy) [v removeFromSuperview];
         [self.rows removeAllObjects];
         OVModelRow *none = [OVModelRow rowFor:nil target:self];
         self.rows[kNoLoRA] = none;
         [self place:none in:self.loraList];
+        OVModelRow *noVox = [OVModelRow rowFor:nil none:kNoVoxLoRA target:self];
+        self.rows[kNoVoxLoRA] = noVox;
+        [self place:noVox in:self.voxLoraList];
         for (OVModel *m in mm.all) {
             if (m.hidden || m.catalog) continue;
             OVModelRow *row = [OVModelRow rowFor:m target:self];
@@ -409,6 +507,7 @@ static NSString *DetailsText(NSString *details) {
         }
     } else {
         [self.rows[kNoLoRA] update:nil];
+        [self.rows[kNoVoxLoRA] update:nil];
         for (OVModel *m in mm.all) [self.rows[m.repo] update:m];
     }
     self.emptyState.hidden = mm.catalogLoading;
@@ -427,9 +526,10 @@ static NSString *DetailsText(NSString *details) {
 - (void)useModel:(NSButton *)b {
     OVModels *mm = [OVModels shared];
     if ([b.identifier isEqualToString:kNoLoRA]) { [mm selectLoRA:nil]; [self reloadEngine]; return; }
+    if ([b.identifier isEqualToString:kNoVoxLoRA]) { [mm clearLoRAOfKind:OVModelVoxLoRA]; return; }
     OVModel *m = [self model:b];
     if (!m) return;
-    if (m.kind == OVModelLoRA) { [mm selectLoRA:m]; [self reloadEngine]; return; }
+    if (m.kind == OVModelLoRA || m.kind == OVModelVoxLoRA) { [mm selectLoRA:m]; [self reloadEngine]; return; }
     if (!m.installed) return;
     [mm select:m];
     if (m.kind == OVModelTTS) [self reloadEngine];
@@ -438,6 +538,18 @@ static NSString *DetailsText(NSString *details) {
 - (void)useCatalogLoRA:(NSButton *)b { OVModel *m = [self model:b]; if (m) { [[OVModels shared] selectLoRA:m]; [self reloadEngine]; } }
 - (void)catalogKindChanged:(id)s { [self refresh]; }
 - (void)refreshCatalog:(id)s { [[OVModels shared] refreshCatalog]; }
+- (void)downloadElsewhere:(NSButton *)b {
+    OVModel *m = [self model:b];
+    if (!m) return;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = NO;
+    panel.canChooseDirectories = YES;
+    panel.canCreateDirectories = YES;
+    panel.prompt = L(@"Download here");
+    [panel beginSheetModalForWindow:self.view.window completionHandler:^(NSModalResponse r) {
+        if (r == NSModalResponseOK && panel.URL) [[OVModels shared] download:m toFolder:panel.URL.path];
+    }];
+}
 - (void)downloadModel:(NSButton *)b { OVModel *m = [self model:b]; if (m) [[OVModels shared] download:m]; }
 - (void)cancelModel:(NSButton *)b { OVModel *m = [self model:b]; if (m) [[OVModels shared] cancelDownload:m]; }
 - (void)revealModel:(NSButton *)b {
@@ -462,6 +574,30 @@ static NSString *DetailsText(NSString *details) {
     [[OVWorker shared] stop];
     NSError *err = nil;
     if (![[OVModels shared] remove:m error:&err] && err) [[NSAlert alertWithError:err] runModal];
+}
+/// Says why and returns YES when the run this checkpoint belongs to is training now.
+- (BOOL)refuseWhileTraining:(OVModel *)m {
+    if (![OVVoxTraining isTraining:m.repo.stringByDeletingLastPathComponent.lastPathComponent]) return NO;
+    NSAlert *a = [NSAlert new];
+    a.messageText = L(@"This voice is training now");
+    a.informativeText = L(@"Stop the training or wait for it to finish, then delete.");
+    [a runModal];
+    return YES;
+}
+- (void)deleteTrained:(NSButton *)b {
+    OVModel *m = [self model:b];
+    if (!m || !TrainedHere(m) || [self refuseWhileTraining:m]) return;
+    NSAlert *a = [NSAlert new];
+    a.messageText = [NSString stringWithFormat:L(@"Delete “%@”?"), m.title];
+    a.informativeText = L(@"The files will be moved to the Trash.");
+    [a addButtonWithTitle:L(@"Delete")];
+    [a addButtonWithTitle:L(@"Cancel")];
+    a.buttons.firstObject.hasDestructiveAction = YES;
+    if ([a runModal] != NSAlertFirstButtonReturn || [self refuseWhileTraining:m]) return;
+    if (OVModels.shared.voxLoRA == m) [OVModels.shared clearLoRAOfKind:OVModelVoxLoRA];
+    NSError *err = nil;
+    if (![NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:m.repo] resultingItemURL:nil error:&err] && err) [[NSAlert alertWithError:err] runModal];
+    [OVModels.shared rescan];
 }
 - (void)forgetModel:(NSButton *)b { OVModel *m = [self model:b]; if (m) [[OVModels shared] removeCustom:m]; }
 - (void)rescan:(id)s { [[OVModels shared] rescan]; }
@@ -497,11 +633,11 @@ static NSString *DetailsText(NSString *details) {
 
 - (void)addCustom:(id)s {
     NSInteger k = self.kindPopup.indexOfSelectedItem;
-    OVModelKind kind = k == 0 ? OVModelLoRA : k == 1 ? OVModelTTS : OVModelASR;
+    OVModelKind kind = k == 0 ? OVModelLoRA : k == 1 ? OVModelTTS : k == 3 ? OVModelVox : k == 4 ? OVModelVoxLoRA : OVModelASR;
     OVModel *m = [[OVModels shared] addCustomRepo:self.repoField.stringValue kind:kind];
     if (!m) { self.addStatus.stringValue = L(@"Enter a model as “author/name”, a link, or an existing folder."); return; }
     self.repoField.stringValue = @"";
-    if (m.kind == OVModelLoRA) {
+    if (m.kind == OVModelLoRA || m.kind == OVModelVoxLoRA) {
         [[OVModels shared] selectLoRA:m];
         [self reloadEngine];
         self.addStatus.stringValue = m.installed ? [NSString stringWithFormat:L(@"LoRA “%@” is connected."), m.title]

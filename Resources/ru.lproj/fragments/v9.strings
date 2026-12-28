@@ -1,0 +1,10 @@
+"%@ This text will be spoken in %@. The original accent stays in this mode." = "%@ Этот текст прозвучит на %@. Исходный акцент останется в этом режиме.";
+"Before" = "До";
+"After" = "После";
+"noise removed" = "шум убран";
+"hum removed" = "гул убран";
+"silence trimmed" = "тишина обрезана";
+"volume evened out" = "громкость выровнена";
+"studio sound" = "студийный звук";
+"Recording cleaned: %@" = "Запись очищена: %@";
+"Studio sound: clean voice samples by themselves" = "Студийный звук: образцы голоса очищаются сами";

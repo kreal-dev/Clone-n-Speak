@@ -147,6 +147,11 @@ def cmd_convert(req):
         raise RvcError("Seed-VC failed — see the log on the Setup page. Close other apps and try again.")
     dest = cns_rvc.unique_path(outdir, "%s_seedvc" % cns_rvc.safe_stem(req["input"]), ".wav")
     shutil.move(os.path.join(out_dir, produced[0]), dest)
+    try:  # Seed-VC puts a click where the source is silent
+        import cns_studio
+        cns_studio.clean_file(dest, source)
+    except ImportError:
+        pass
     cns_proto.progress(1.0)
     import resource
     child_gb = round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1e9, 2)   # bytes on macOS (RSS, not MPS)

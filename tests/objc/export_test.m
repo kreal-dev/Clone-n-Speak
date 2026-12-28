@@ -269,6 +269,38 @@ static void testDefaultSearch(NSString *src) {
     ASSERT([argv containsString:@"-nostdin"] && [argv containsString:@"-loglevel error"], "argv: %s", argv.UTF8String);
 }
 
+/// The artist and the track cns_tags.py writes into the WAV stay in the M4A, ALAC and FLAC copies, and the sound too.
+static void testTags(void) {
+    NSString *src = WriteSine(@"tags.wav", 24000);
+    NSMutableData *d = [NSMutableData dataWithContentsOfFile:src], *info = [NSMutableData dataWithBytes:"INFO" length:4];
+    void (^chunk)(NSMutableData *, const char *, NSData *) = ^(NSMutableData *to, const char *name, NSData *body) {
+        uint32_t n = (uint32_t)body.length;
+        [to appendBytes:name length:4]; [to appendBytes:&n length:4]; [to appendData:body];
+        if (n & 1) [to appendBytes:"" length:1];
+    };
+    chunk(info, "INAM", [@"Это проверка звука." dataUsingEncoding:NSUTF8StringEncoding]);
+    chunk(info, "IART", [@"Диктор" dataUsingEncoding:NSUTF8StringEncoding]);
+    chunk(d, "LIST", info);
+    uint32_t size = (uint32_t)d.length - 8;
+    [d replaceBytesInRange:NSMakeRange(4, 4) withBytes:&size];
+    [d writeToFile:src atomically:YES];
+    NSUInteger samples = ReadSamples(src, NULL).count;
+    for (NSNumber *f in @[@(OVExportM4A), @(OVExportALAC), @(OVExportFLAC)]) {
+        NSString *out = Export(src, [NSString stringWithFormat:@"tags-%@", f], f.integerValue, 0);
+        NSMutableDictionary *got = [NSMutableDictionary dictionary];
+        for (AVMetadataItem *i in [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:out] options:nil].commonMetadata)
+            if (i.commonKey && i.stringValue) got[i.commonKey] = i.stringValue;
+        if (f.integerValue == OVExportFLAC) {   // macOS does not list a FLAC's comments: they are looked for in the file
+            NSData *raw = [NSData dataWithContentsOfFile:out];
+            for (NSString *t in @[@"TITLE=Это проверка звука.", @"ARTIST=Диктор"])
+                ASSERT([raw rangeOfData:[t dataUsingEncoding:NSUTF8StringEncoding] options:0 range:NSMakeRange(0, raw.length)].length, "%@", t);
+        } else {
+            ASSERT([got[AVMetadataCommonKeyTitle] isEqual:@"Это проверка звука."] && [got[AVMetadataCommonKeyArtist] isEqual:@"Диктор"], "%@: %@", f, got);
+        }
+        if (f.integerValue != OVExportM4A) ASSERT(ReadSamples(out, NULL).count == samples, "%@ keeps every sample", f);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         gTmp = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"cns-export-test-" stringByAppendingString:[NSUUID UUID].UUIDString]];
@@ -278,6 +310,7 @@ int main(void) {
         testAACDurationAndLevel(src);
         testWAVCopyKeepsSamples(src);
         testNameCollision(src);
+        testTags();
         testEmptyAndMissingSource();
         testAACAnyRateAndChannels();
         {

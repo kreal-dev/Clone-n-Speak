@@ -138,6 +138,8 @@ input[type=range]::-webkit-slider-thumb { appearance: none; width: 16px; height:
 .pop { position: fixed; z-index: 40; min-width: 200px; max-width: 420px; max-height: 70vh; overflow-y: auto; background: var(--surface); border: 1px solid var(--ghostBorder); border-radius: 12px; padding: 6px; box-shadow: 0 12px 34px #0006; }
 .pop button.mi { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; border: 0; background: none; border-radius: 7px; padding: 5px 10px; text-align: left; }
 .pop button.mi:hover, .pop button.mi:focus { background: var(--accentSoft); outline: none; } .pop button.mi:disabled { opacity: .45; }
+.pop .col.offer { gap: 2px; align-items: flex-start; }
+.pop .pad.langs { gap: 4px; }
 .pop .pad { padding: 10px 12px; display: flex; flex-direction: column; gap: 12px; }
 dialog { border: 1px solid var(--ghostBorder); border-radius: 16px; background: var(--surface); color: var(--text); padding: 22px 24px; width: min(560px, calc(100vw - 60px)); max-height: calc(100vh - 60px); box-shadow: 0 24px 60px #0008; }
 dialog.wide { width: min(860px, calc(100vw - 60px)); } dialog::backdrop { background: #0007; }
@@ -147,3 +149,15 @@ dialog > .col { gap: 14px; } dialog h2 { font-size: 18px; font-weight: 650; }
 @media (max-width: 1080px) { .split { grid-template-columns: 220px minmax(0, 1fr); gap: 16px; } .page { padding: 20px; } }
 @media (max-width: 1000px) { .split { grid-template-columns: minmax(0, 1fr); } .split > .card { position: static; max-height: 260px; } .split .scroll { min-height: 0; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+canvas.wave:focus-visible, canvas.analyzer:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+canvas.analyzer { width: 100%; height: 220px; display: block; border-radius: 10px; background: var(--log); cursor: crosshair; }
+/* Speech: the player under an older take, dragging takes out */
+.takebar:not(:empty) { padding: 0 0 10px 44px; }
+.item[draggable="true"] { cursor: grab; }
+
+/* task parameters, the Log page, the Bridge QR code */
+.kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0; max-height: 30vh; overflow: auto; font-size: 13px; }
+.kv dt { color: var(--muted); } .kv dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+pre.log.live { max-height: calc(100vh - 230px); min-height: 200px; }
+.qr { flex: none; border-radius: 8px; }
+.btn[hidden] { display: none; }

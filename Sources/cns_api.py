@@ -18,6 +18,7 @@ import json
 import os
 import re
 import secrets
+import select
 import signal
 import socket
 import stat
@@ -72,7 +73,7 @@ NAME_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")   # voice / model
 LANG_RE = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
 MOOD_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 F0_METHODS = ("rmvpe", "crepe", "crepe-tiny", "fcpe", "harvest", "pm", "dio")
-OUTPUT_TYPES = {"audio/wav", "audio/x-wav", "audio/mp4", "audio/flac", "audio/mpeg", "audio/x-m4a", "audio/ogg"}
+OUTPUT_TYPES = {"audio/wav", "audio/x-wav", "audio/mp4", "audio/flac", "audio/mpeg", "audio/x-m4a", "audio/ogg", "application/json"}
 ACTIVE_STATES = ("queued", "running", "starting")
 
 # field: (kind, required, constraint).  kinds: str, id, int, num, bool, enum, obj.  additionalProperties: false.
@@ -84,6 +85,15 @@ SCHEMAS = {
         "mood": ("re", False, MOOD_RE),
         "speed": ("num", False, (0.5, 2.0)),
         "format": ("enum", False, ("wav", "m4a", "flac")),
+        "engine": ("enum", False, ("omnivoice", "voxcpm2", "more")),
+        "mode": ("enum", False, ("clone", "ultimate")),      # VoxCPM2 only, as is the instruction
+        "instruction": ("str", False, (0, 500)),
+        "designedId": ("re", False, r"d[0-9]{1,24}"),        # a voice made by /v1/voices/design
+    },
+    "design": {
+        "description": ("str", True, (1, 500)),
+        "language": ("re", False, LANG_RE),
+        "count": ("int", False, (1, 3)),
     },
     "clone": {
         "name": ("str", True, (1, 60)),
@@ -105,16 +115,108 @@ SCHEMAS = {
     },
     "pair": {"name": ("raw", True, (1, 200))},   # sanitized afterwards, not rejected
 }
-if os.environ.get("CNS_API_ENGINES") == "1":     # the Windows / Linux app: two speech engines
-    SCHEMAS["synthesize"].update({
-        "engine": ("enum", False, ("omnivoice", "voxcpm2")),
-        "mode": ("enum", False, ("clone", "ultimate")),
-        "instruction": ("str", False, (0, 500)),
-    })
 
 
 def _has_control(s: str) -> bool:
     return any(unicodedata.category(c).startswith("C") for c in s)
+
+
+# ---------------------------------------------------------------- OpenAI-compatible speech (/v1/audio/*)
+
+SPEECH_FORMATS = {"wav": ("audio/wav", "audio/x-wav"), "flac": ("audio/flac",), "m4a": ("audio/mp4", "audio/x-m4a")}
+ENGINES = ("omnivoice", "voxcpm2")
+ERROR_TYPES = {401: "authentication_error", 403: "permission_error", 404: "not_found_error", 429: "rate_limit_error"}
+ERROR_TEXT = {
+    "unauthorized": "Missing or wrong API key. Copy it on the API page of Clone'n'Speak.",
+    "forbidden": "This request is not allowed: wrong Host, or it comes from a web page.",
+    "too_many_attempts": "Too many wrong keys. Wait a minute.",
+    "rate_limited": "Too many requests. Wait a moment.",
+    "too_many_active_jobs": "Too many tasks are running. Wait for one to finish.",
+    "too_large": "The request is too large.",
+    "invalid_json": "The body is not valid JSON.",
+    "not_found": "No such address.",
+    "method_not_allowed": "This method is not allowed here.",
+    "internal": "Internal error.",
+}
+NO_RETRY = (("x-should-retry", "false"),)     # the openai client would otherwise start a failed job two more times
+
+
+def speech_request(data, voices, limits: Limits):
+    """An OpenAI speech body -> (synthesize params, None) or (None, (status, code, message)).  Fields that are not
+    used here (OpenAI adds them over time) are ignored; nothing but the values below is ever passed on."""
+    def bad(message, code="invalid_value", status=400):
+        return None, (status, code, message)
+
+    if not isinstance(data, dict):
+        return bad("The body must be a JSON object.")
+    text = data.get("input")
+    if not isinstance(text, str) or not text.strip():
+        return bad("'input' must be a non-empty string.")
+    if len(text) > limits.text_chars:
+        return bad("'input' is longer than %d characters." % limits.text_chars)
+    model = data.get("model")
+    if model is not None and not isinstance(model, str):
+        return bad("'model' must be a string.")
+    fmt = data.get("response_format")
+    fmt = "wav" if fmt is None else fmt
+    if not isinstance(fmt, str) or fmt not in SPEECH_FORMATS:
+        return bad("'response_format' must be one of: %s." % ", ".join(SPEECH_FORMATS), "unsupported_format")
+    if data.get("stream_format") not in (None, "audio"):
+        return bad("'stream_format' can only be \"audio\": the answer is the whole file.", "unsupported_format")
+    params = {"text": text, "format": fmt}
+    speed = data.get("speed")
+    if speed is not None:
+        if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not 0.5 <= speed <= 2.0:
+            return bad("'speed' must be a number within 0.5..2.0.")
+        params["speed"] = speed
+    how = data.get("instructions")
+    if how is not None:
+        if not isinstance(how, str) or len(how) > 500:
+            return bad("'instructions' must be a string of at most 500 characters.")
+        params["instruction"] = how
+    for key, pattern in (("language", LANG_RE), ("mood", MOOD_RE)):   # ours, on top of OpenAI's fields
+        value = data.get(key)
+        if value is not None:
+            if not isinstance(value, str) or not re.fullmatch(pattern, value):
+                return bad("'%s' is not one of the values /v1/synthesize takes." % key)
+            params[key] = value
+    if model in ENGINES:
+        params["engine"] = model
+    else:
+        params["appEngine"] = True          # any other name ("tts-1"): the engine chosen in the app
+    designed = data.get("designedId")
+    if designed is not None and data.get("voice") in (None, ""):
+        if not isinstance(designed, str) or not re.fullmatch(r"d[0-9]{1,24}", designed):
+            return bad("'designedId' is an id from /v1/voices/design.")
+        params["designedId"] = designed
+        return params, None
+    voice = data.get("voice")
+    if isinstance(voice, dict):
+        voice = voice.get("id")
+    found = find_voice(voices, voice)
+    if found is None:
+        names = ", ".join(str(v.get("name") or v.get("id")) for v in voices[:20] if isinstance(v, dict))
+        what = "No 'voice' given." if not isinstance(voice, str) or not voice else "Unknown voice '%s'." % voice[:60]
+        return bad("%s %s" % (what, "Voices: %s." % names if names else "There are no voices yet: add one in the app."),
+                   "unknown_voice", 404)
+    params["voice"] = found
+    return params, None
+
+
+def find_voice(voices, wanted):
+    """The id of the voice with this id, else of the first one with this name (case does not matter)."""
+    if not isinstance(wanted, str) or not wanted:
+        return None
+    def fold(s):
+        return unicodedata.normalize("NFC", str(s)).strip().casefold()
+    known = [v for v in voices if isinstance(v, dict) and isinstance(v.get("id"), str)]
+    for v in known:
+        if v["id"] == wanted:
+            return v["id"]
+    for v in known:
+        if v.get("name") and fold(v["name"]) == fold(wanted):
+            return v["id"]
+    return None
 
 
 def validate(schema: dict, data, limits: Limits, path: str = ""):
@@ -268,6 +370,9 @@ class _Core:
         self.last_tick = -1e9
         self.origin_locks = {}
         self.last_seen = {}
+        self.closing = threading.Event()     # set on shutdown: requests that wait for audio give up
+        self.poll = 0.1
+        self.output_grace = 15.0             # a finished job gets this long to show the file that was asked for
         self._purge_orphans()
 
     # --- logging: method, route, status only; never headers
@@ -305,6 +410,10 @@ class _Core:
             self.last_seen[found["id"]] = now
             self.events({"op": "device_seen", "id": found["id"]})
         return "bridge:" + found["id"]
+
+    def device_known(self, device_id) -> bool:
+        with self.lock:
+            return any(d["id"] == device_id for d in self.devices)
 
     def note_bad_auth(self, kind) -> bool:
         """Record a failed attempt; True once the per-minute budget is spent (answer 429, still never block a valid key)."""
@@ -566,6 +675,13 @@ class _Handler(BaseHTTPRequestHandler):
         self._expect = True
         return True
 
+    _openai = False       # /v1/audio/*: errors take OpenAI's shape
+
+    def _error(self, code, name, message=None, headers=()):
+        kind = ERROR_TYPES.get(code, "server_error" if code >= 500 else "invalid_request_error")
+        self._json(code, {"error": {"message": message or ERROR_TEXT.get(name, name), "type": kind, "code": name}},
+                   headers)
+
     def _json(self, code, obj, headers=()):
         body = json.dumps(obj, ensure_ascii=True).encode("ascii")
         self._reply(code, body, "application/json", headers)
@@ -593,8 +709,8 @@ class _Handler(BaseHTTPRequestHandler):
         (re.compile(r"^/v1/jobs/[^/]+$"), "/v1/jobs/{id}"),
         (re.compile(r"^/bridge/pair/[^/]+$"), "/bridge/pair/{id}"),
     )
-    LOG_FIXED = ("/v1/voices", "/v1/models", "/v1/jobs", "/v1/uploads", "/v1/synthesize", "/v1/clone",
-                 "/v1/convert", "/bridge/pair")
+    LOG_FIXED = ("/v1/voices", "/v1/voices/design", "/v1/models", "/v1/jobs", "/v1/uploads", "/v1/synthesize", "/v1/clone",
+                 "/v1/convert", "/bridge/pair", "/v1/audio/speech", "/v1/audio/voices")
 
     def _logmethod(self):
         m = self.command if isinstance(self.command, str) else ""
@@ -610,6 +726,8 @@ class _Handler(BaseHTTPRequestHandler):
         return "(other)"            # arbitrary client text is never written to the log
 
     def _fail(self, code, error, headers=()):
+        if self._openai:
+            return self._error(code, error, headers=headers)
         self._json(code, {"error": error}, headers)
 
     def _expect_continue(self):
@@ -646,6 +764,7 @@ class _Handler(BaseHTTPRequestHandler):
         has_body = self.command in ("POST", "PUT", "PATCH") or "Content-Length" in self.headers
         te = self.headers.get("Transfer-Encoding")
         self._unread = has_body or te is not None
+        self._openai = self.path.split("?", 1)[0].startswith("/v1/audio/")
         # 1. Host (DNS rebinding) and Origin (browsers / CORS) before anything else
         hosts = self.headers.get_all("Host") or []
         if len(hosts) != 1 or hosts[0].strip().lower() not in srv.allowed_hosts():
@@ -682,8 +801,12 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command == "GET":
             if path == "/v1/voices":
                 return self._json(200, {"voices": _scrub(self._catalog().get("voices", []))})
-            if path == "/v1/models":
-                return self._json(200, {"models": _scrub(self._catalog().get("models", {}))})
+            if path == "/v1/models":   # "models" is this API's own list, "data" is what OpenAI clients read
+                return self._json(200, {"models": _scrub(self._catalog().get("models", {})), "object": "list",
+                                        "data": [{"id": e, "object": "model", "created": 0, "owned_by": "clonenspeak"}
+                                                 for e in ENGINES]})
+            if path == "/v1/audio/voices":
+                return self._json(200, {"voices": _scrub(self._catalog().get("voices", []))})
             if path == "/v1/jobs":
                 jobs = core.backend.jobs(origin) or []
                 return self._json(200, {"jobs": [public_job(j) for j in jobs[:100]]})
@@ -694,8 +817,12 @@ class _Handler(BaseHTTPRequestHandler):
             if m:
                 return self._job_output(m.group(1), origin)
         else:
+            if path == "/v1/audio/speech":
+                return self._speech(origin)
             if path == "/v1/uploads":
                 return self._upload(origin)
+            if path == "/v1/voices/design":
+                return self._design(origin)
             kind = {"/v1/synthesize": "synthesize", "/v1/clone": "clone", "/v1/convert": "convert"}.get(path)
             if kind:
                 return self._submit(kind, origin)
@@ -842,17 +969,116 @@ class _Handler(BaseHTTPRequestHandler):
             if up is None:
                 return self._fail(404, "unknown_upload")
             params["uploadPath"] = up["path"]
-        with core.origin_lock(origin):
-            active = [j for j in (core.backend.jobs(origin) or [])
-                      if str(j.get("state", "")).lower() in ACTIVE_STATES]
-            if len(active) >= L.active_jobs:
-                return self._fail(429, "too_many_active_jobs", [("Retry-After", "5")])
-            job_id, error = core.backend.submit(kind, params, origin)
+        started = self._start_job(kind, params, origin)
+        if started is None:
+            return
+        job_id, error = started
         if not job_id:
             return self._fail(400, redact(error, 200) or "rejected")
         if "uploadId" in data:
             core.note_upload_job(data["uploadId"], str(job_id)[:64], origin)
         self._json(202, {"jobId": str(job_id)[:64]})
+
+    def _start_job(self, kind, params, origin):
+        """(job_id, error) from the backend, or None after answering that too many tasks are running."""
+        core = self.server.core
+        with core.origin_lock(origin):
+            active = [j for j in (core.backend.jobs(origin) or [])
+                      if str(j.get("state", "")).lower() in ACTIVE_STATES]
+            if len(active) >= core.limits.active_jobs:
+                self._fail(429, "too_many_active_jobs", [("Retry-After", "5")])
+                return None
+            return core.backend.submit(kind, params, origin)
+
+    # --- new voices from a description: the answer holds their ids and sound
+    def _design(self, origin):
+        L = self.server.core.limits
+        data = self._json_body(L.json_body)
+        if data is None:
+            return
+        err = validate(SCHEMAS["design"], data, L)
+        if err:
+            return self._fail(400, err)
+        started = self._start_job("design", dict(data), origin)
+        if started is None:
+            return
+        job_id, error = started
+        if not job_id:
+            return self._fail(400, redact(error, 200) or "rejected")
+        self._await_audio(str(job_id)[:64], origin, "json")
+
+    # --- OpenAI speech: the same job as /v1/synthesize, but the answer is the audio itself
+    def _speech(self, origin):
+        core = self.server.core
+        L = core.limits
+        data = self._json_body(max(L.json_body, L.text_chars * 6 + 4096))
+        if data is None:
+            return
+        voices = self._catalog().get("voices", [])
+        params, problem = speech_request(data, voices, L)
+        if problem:
+            return self._error(problem[0], problem[1], problem[2])
+        started = self._start_job("synthesize", params, origin)
+        if started is None:
+            return
+        job_id, error = started
+        if not job_id:
+            return self._rejected(redact(error, 200) or "rejected")
+        self._await_audio(str(job_id)[:64], origin, params["format"])
+
+    def _rejected(self, error):
+        why = error[len("rejected: "):] if error.startswith("rejected: ") else error
+        if why == "app_unavailable":
+            return self._error(503, why, "Clone'n'Speak did not answer.", NO_RETRY)
+        if why.startswith("unknown voice"):
+            return self._error(404, "unknown_voice", "This voice is not ready for that engine.")
+        if why.startswith("engine_not_ready"):
+            return self._error(400, "engine_not_ready", why.partition(": ")[2] or why)
+        return self._error(400, "rejected", why)
+
+    def _client_gone(self):
+        try:
+            if not select.select([self.connection], [], [], 0)[0]:
+                return False
+            return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
+    def _await_audio(self, job_id, origin, fmt):
+        """Hold the request until the job's file is there.  A client that hangs up stops the job."""
+        core = self.server.core
+        since = None              # first moment the job was neither running nor done with the right file
+        while not core.closing.is_set():
+            if self._client_gone():
+                core.backend.stop(job_id)
+                self.close_connection = True
+                core.log("speech: client went away, job stopped")
+                return
+            if origin.startswith("bridge:") and not core.device_known(origin[7:]):     # revoked while waiting
+                core.backend.stop(job_id)
+                return self._error(401, "unauthorized")
+            s = core.backend.job(job_id, origin)
+            state = str(s.get("state", "")).lower() if isinstance(s, dict) else None
+            if state == "failed":
+                return self._error(500, "job_failed", redact(s.get("error"), 300) or "Speaking failed.", NO_RETRY)
+            if state == "stopped":
+                return self._error(409, "job_stopped", "The task was stopped in Clone'n'Speak.", NO_RETRY)
+            if state == "succeeded":
+                out = s.get("output")
+                # the app may report success a moment before the file is converted to the asked format
+                if isinstance(out, dict) and out.get("type") in SPEECH_FORMATS.get(fmt, ("application/json",)):
+                    if not self._send_output(out):
+                        self._error(500, "no_output", "The audio file is missing.", NO_RETRY)
+                    return
+            if state in ACTIVE_STATES:
+                since = None
+            else:                 # not reported yet, or done without the file
+                since = since or time.monotonic()
+                if time.monotonic() - since > core.output_grace:
+                    core.backend.stop(job_id)
+                    return self._error(500, "no_output", "No %s file was made." % fmt, NO_RETRY)
+            core.closing.wait(core.poll)
+        self._error(503, "shutting_down", "The API is being switched off.", NO_RETRY)
 
     @staticmethod
     def _known(cat, kind, ident):
@@ -886,22 +1112,26 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _job_output(self, job_id, origin):
         s = self._snapshot(job_id, origin)
-        out = s.get("output") if s else None
-        if not isinstance(out, dict) or not isinstance(out.get("path"), str):
+        if not self._send_output(s.get("output") if s else None):
             return self._fail(404, "not_found")
+
+    def _send_output(self, out):
+        """Send a job's file; False (nothing sent) unless it is a regular file inside the outputs folder."""
+        if not isinstance(out, dict) or not isinstance(out.get("path"), str):
+            return False
         root = os.path.realpath(self.server.core.outputs_dir)
         real = os.path.realpath(out["path"])
         if os.path.commonpath([root, real]) != root or real == root:
             self.server.core.log("output outside outputs dir refused")
-            return self._fail(404, "not_found")
+            return False
         try:
             fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
         except OSError:
-            return self._fail(404, "not_found")
+            return False
         with os.fdopen(fd, "rb") as f:
             st = os.fstat(f.fileno())
             if not stat.S_ISREG(st.st_mode):
-                return self._fail(404, "not_found")
+                return False
             name = re.sub(r"[^A-Za-z0-9._-]", "_", str(out.get("name") or os.path.basename(real)))[:100] or "output"
             ctype = out.get("type") if out.get("type") in OUTPUT_TYPES else "application/octet-stream"
             self.send_response_only(200)
@@ -915,7 +1145,8 @@ class _Handler(BaseHTTPRequestHandler):
                 if not chunk:
                     break
                 self.wfile.write(chunk)
-        self.server.core.log("GET output -> 200")
+        self.server.core.log("%s %s -> 200" % (self._logmethod(), self._logroute()))
+        return True
 
     # --- Bridge pairing (no authentication; strictly limited)
     def _pair_post(self):
@@ -1023,6 +1254,7 @@ class ApiServer:
             self.core.devices = [d for d in self.core.devices if d["id"] != device_id]
 
     def shutdown(self) -> None:
+        self.core.closing.set()
         for srv in (self._bridge, self._local):
             if srv is not None:
                 srv.shutdown()

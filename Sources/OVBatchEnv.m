@@ -2,9 +2,14 @@
 // Foundation-only test build.
 #import "OVBatchEnv.h"
 #import "OVStore.h"
+#import "OVVox.h"
+#import "OVNativeAccent.h"
 #import "OVWorker.h"
 #import "OVPaths.h"
 #import "OVLocale.h"
+#import "OVModels.h"
+
+static BOOL MoreSelected(void) { return [[NSUserDefaults.standardUserDefaults stringForKey:@"speechEngine"] isEqualToString:@"more"]; }
 
 /// Speaks one item through the shared worker (the model stays loaded between items).
 @interface OVBatchWorkerSynth : NSObject <OVBatchSynth>
@@ -41,12 +46,34 @@
 
 @implementation OVBatchAppEnvironment
 
-- (NSDictionary *)modelSpec { return [OVSettings modelSpec]; }
+- (NSDictionary *)modelSpec { return MoreSelected() ? [OVModels.shared moreSpec] : [OVSettings modelSpec]; }   // OmniVoice; adaptRequest: puts VoxCPM2 in its place
+- (NSString *)engine { return MoreSelected() ? @"more" : [OVVox selected] ? @"voxcpm2" : @"omnivoice"; }
+- (void)adaptRequest:(NSMutableDictionary *)request voiceId:(NSString *)voiceId engine:(NSString *)engine {
+    if ([engine isEqualToString:@"more"]) { [OVModels.shared fillMoreRequest:request]; return; }
+    if ([engine isEqualToString:@"voxcpm2"])
+        [OVVox fillRequest:request voice:voiceId ? [[OVVoices shared] voiceWithId:voiceId] : nil
+                      mood:[NSUserDefaults.standardUserDefaults stringForKey:@"styleMood"] live:NO];
+    NSString *mood = [NSUserDefaults.standardUserDefaults stringForKey:@"styleMood"];
+    if (![engine isEqualToString:@"voxcpm2"]) [OVSettings addEmotion:request mood:mood];
+    if (voiceId && [[[OVVoices shared] voiceWithId:voiceId] workerSpecForMood:mood] && request[@"params"])
+        request[@"params"] = [OVSettings params:request[@"params"] overRecordingOfMood:mood];
+    [OVNativeAccent attach:request];
+}
 - (NSDictionary *)generationParams { return [OVSettings generationParams]; }
 
 - (NSDictionary *)voiceSpecForId:(NSString *)voiceId language:(NSString *)language {
     OVVoice *v = [[OVVoices shared] voiceWithId:voiceId];
-    return v.ready ? [v workerSpecForLanguage:language] : nil;
+    if (([OVVox selected] || MoreSelected()) && [OVVox canUse:v]) return v.workerSpec;   // adaptRequest: picks the rest
+    if (!v.ready) return nil;
+    // the chosen mood has its own recording in this voice: speak from that sample, like the Speech page
+    return [v workerSpecForMood:[NSUserDefaults.standardUserDefaults stringForKey:@"styleMood"] language:language] ?: [v workerSpecForLanguage:language];
+}
+
+- (NSArray<NSDictionary *> *)currentChain {
+    NSMutableArray *active = [NSMutableArray array];
+    for (NSDictionary *e in [NSUserDefaults.standardUserDefaults arrayForKey:@"effectsChain"])
+        if ([e isKindOfClass:NSDictionary.class] && [e[@"on"] boolValue]) [active addObject:e];
+    return active;
 }
 
 - (NSString *)identifierOfVoice:(OVVoice *)voice { return voice.identifier; }

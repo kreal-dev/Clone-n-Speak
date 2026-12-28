@@ -122,8 +122,49 @@ def _python_in(d):
     return os.path.join(d, "Scripts", "python.exe") if WINDOWS else os.path.join(d, "bin", "python")
 
 
+custom = ""   # the user's own interpreter (setting runtimePath); CNS_RUNTIME is stronger
+
+
+def chosen():
+    return custom if custom and not os.environ.get("CNS_RUNTIME") and os.path.isfile(custom) else ""
+
+
+def env_root(py):
+    d = os.path.dirname(py)
+    return os.path.dirname(d) if os.path.basename(d).lower() in ("scripts", "bin") else d
+
+
+def find_python(path):
+    """The interpreter of an environment, given as its folder or as the python file itself."""
+    path = os.path.abspath(os.path.expanduser(str(path).strip().strip('"')))
+    if os.path.isfile(path):
+        return path if os.path.basename(path).lower().startswith("python") else ""
+    # a conda environment on Windows keeps python.exe in its root
+    return next((p for p in (_python_in(path), os.path.join(path, "python.exe" if WINDOWS else "python")) if os.path.isfile(p)), "")
+
+
+def check(path):
+    py = find_python(path)
+    if not py:
+        raise ValueError("No Python was found there.")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "VIRTUAL_ENV", "CONDA"))}
+    p = popen([py, "-c", "import torch, omnivoice"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+              errors="replace", env=env, cwd=support())
+    try:
+        err = p.communicate(timeout=180)[1]
+    except subprocess.TimeoutExpired:
+        kill(p)
+        raise ValueError("This environment did not answer in time.")
+    if p.returncode:
+        why = (err.strip().splitlines() or ["?"])[-1]
+        raise ValueError("torch and omnivoice could not be imported there: %s" % why[:200])
+    return py
+
+
 def python():
     """The interpreter of the engines. Started from an environment that already has them (a checkout), that one."""
+    if chosen():
+        return chosen()
     p = _python_in(home())
     if os.path.isfile(p):
         return p
@@ -141,7 +182,7 @@ def wanted():
 
 def ffmpeg():
     """The copy that came with the environment; put into CNS_FFMPEG so that the app's own tools find it."""
-    base = os.path.join(home(), "Lib" if WINDOWS else "lib")
+    base = os.path.join(env_root(chosen()) if chosen() else home(), "Lib" if WINDOWS else "lib")
     for d, _, files in os.walk(base) if os.path.isdir(base) else ():
         if d.replace("\\", "/").endswith("imageio_ffmpeg/binaries"):
             for f in files:
@@ -162,6 +203,8 @@ def has_nvidia():
 
 class Runtime:
     def __init__(self, app):
+        global custom
+        custom = app.settings["runtimePath"]
         self.app, self.gpu = app, has_nvidia()
         self.marker = os.path.join(home(), "clonenspeak.json")
         self._use_ffmpeg()
@@ -174,6 +217,8 @@ class Runtime:
 
     def view(self):
         """missing | old (the app was updated and wants other packages) | ready."""
+        if chosen():
+            return {"state": "ready", "build": "cuda" if self.gpu else "cpu", "path": env_root(chosen()), "gpu": self.gpu, "disk_gb": 0, "custom": chosen()}
         m, own = read_json(self.marker, {}), os.path.isfile(_python_in(home()))
         state = "ready" if own and m.get("packages") == wanted() else "old" if own and m else "missing"
         if state == "missing" and own and os.environ.get("CNS_RUNTIME"):   # an environment someone made by hand
@@ -192,6 +237,8 @@ class Runtime:
     def install(self, job, cpu=False):
         if self.app.settings["offline"]:
             raise ValueError("Offline mode is on.")
+        if chosen():   # nothing is ever installed into an environment of the user's
+            raise ValueError("Go back to the app's own engine first.")
         kind = "cuda" if self.gpu and not cpu else "cpu"
         os.makedirs(home(), exist_ok=True)
         free = shutil.disk_usage(home()).free / 1e9
@@ -257,6 +304,8 @@ class Runtime:
 
     def update_ytdlp(self, job):
         """YouTube changes often: its downloader is the one package that must be newer than the app."""
+        if chosen():
+            raise ValueError("Go back to the app's own engine first.")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("UV_", "PIP_", "PYTHON"))}
         self._run(job, "Updating the YouTube downloader…", [self._uv(job), "pip", "install", "--python", python(), "-U", "yt-dlp"],
                   dict(env, UV_NO_CONFIG="1", NO_COLOR="1"), 0.0, 1.0)

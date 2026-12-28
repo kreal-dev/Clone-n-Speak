@@ -1049,5 +1049,208 @@ class TunnelOwnership(unittest.TestCase):
         p.wait(timeout=10)
 
 
+class SpeechBackend(FakeBackend):
+    """A stand-in engine: a submitted job ends at once with a short audio file (or as `end` says)."""
+
+    def __init__(self, outputs):
+        super().__init__()
+        self.outputs, self.end, self.reject = outputs, "succeeded", None
+        self.voices = [{"id": "anna", "name": "Anna", "language": "uk", "seconds": 12.5},
+                       {"id": "v2", "name": "Олена", "language": "uk", "seconds": 8}]
+
+    def submit(self, kind, params, origin):
+        if self.reject:
+            return None, self.reject
+        jid, err = super().submit(kind, params, origin)
+        snap = self.snapshots[jid]
+        if self.end == "succeeded":
+            path = os.path.join(self.outputs, jid + "." + params["format"])
+            with open(path, "wb") as f:
+                f.write(b"RIFF-" + params["format"].encode())
+            kind_of = {"wav": "audio/wav", "flac": "audio/flac", "m4a": "audio/mp4"}[params["format"]]
+            snap.update(state="succeeded", output={"path": path, "name": "speech." + params["format"], "type": kind_of})
+        else:
+            snap.update(state=self.end, error="engine broke at /Users/x/secret")
+        return jid, err
+
+    def stop(self, job_id):
+        super().stop(job_id)
+        self.snapshots[job_id]["state"] = "stopped"
+
+
+class SpeechTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.backend = SpeechBackend(self.outputs)
+        self.srv.core.backend = self.backend
+        self.srv.core.poll = 0.01
+
+    def speak(self, auth=KEY, headers=None, **body):
+        body = dict({"model": "tts-1", "input": "Hello", "voice": "anna"}, **body)
+        return call(self.port, "POST", "/v1/audio/speech", body={k: v for k, v in body.items() if v is not None},
+                    auth=auth, headers=headers)
+
+    def assertOpenAIError(self, answer, status, code):
+        self.assertEqual(answer[0], status, answer[2])
+        self.assertEqual(sorted(answer[2]["error"]), ["code", "message", "type"])
+        self.assertEqual(answer[2]["error"]["code"], code)
+        self.assertTrue(answer[2]["error"]["message"])
+
+    def test_no_key_is_401_and_nothing_is_submitted(self):
+        for auth in (None, "wrong"):
+            self.assertOpenAIError(self.speak(auth=auth), 401, "unauthorized")
+        self.assertEqual(self.speak(auth=None)[2]["error"]["type"], "authentication_error")
+        self.assertEqual(self.backend.submits, [])
+
+    def test_web_pages_are_refused(self):
+        self.assertOpenAIError(self.speak(headers={"Origin": "https://evil.example"}), 403, "forbidden")
+        self.assertEqual(self.backend.submits, [])
+
+    def test_unknown_or_missing_voice_is_404(self):
+        for voice in (None, "nobody", "../anna", 7):
+            answer = self.speak(voice=voice)
+            self.assertOpenAIError(answer, 404, "unknown_voice")
+            self.assertIn("Anna", answer[2]["error"]["message"])
+        self.assertEqual(self.backend.submits, [])
+
+    def test_voice_by_name_in_any_case_by_id_or_as_object(self):
+        for voice, want in (("ANNA", "anna"), ("олена", "v2"), ("v2", "v2"), ({"id": "anna"}, "anna")):
+            self.assertEqual(self.speak(voice=voice)[0], 200, voice)
+            self.assertEqual(self.backend.submits[-1][1]["voice"], want)
+
+    def test_empty_or_oversized_text_is_400(self):
+        for text in ("", "   ", 5, "x" * 20001):
+            self.assertOpenAIError(self.speak(input=text), 400, "invalid_value")
+        self.assertEqual(self.backend.submits, [])
+
+    def test_three_formats(self):
+        for fmt, ctype in (("wav", "audio/wav"), ("flac", "audio/flac"), ("m4a", "audio/mp4")):
+            status, headers, data = self.speak(response_format=fmt)
+            self.assertEqual((status, headers["content-type"], data), (200, ctype, b"RIFF-" + fmt.encode()))
+        self.assertEqual(self.speak()[1]["content-type"], "audio/wav")
+
+    def test_other_formats_are_400_with_the_list(self):
+        for fmt in ("mp3", "opus", "pcm", "../wav"):
+            answer = self.speak(response_format=fmt)
+            self.assertOpenAIError(answer, 400, "unsupported_format")
+            self.assertIn("wav, flac, m4a", answer[2]["error"]["message"])
+        self.assertOpenAIError(self.speak(stream_format="sse"), 400, "unsupported_format")
+
+    def test_speed(self):
+        for speed in (0.5, 1.25, 2):
+            self.assertEqual(self.speak(speed=speed)[0], 200)
+            self.assertEqual(self.backend.submits[-1][1]["speed"], speed)
+        for speed in (0.25, 4.0, "1", True):
+            self.assertOpenAIError(self.speak(speed=speed), 400, "invalid_value")
+
+    def test_instructions_and_engine_choice(self):
+        self.speak(model="voxcpm2", instructions="whispering")
+        params = self.backend.submits[-1][1]
+        self.assertEqual((params["instruction"], params["engine"]), ("whispering", "voxcpm2"))
+        self.assertNotIn("appEngine", params)
+        self.assertEqual(self.speak(model="omnivoice", instructions="whispering")[0], 200)
+        self.speak(model="gpt-4o-mini-tts")
+        params = self.backend.submits[-1][1]
+        self.assertTrue(params["appEngine"])
+        self.assertNotIn("engine", params)
+        self.assertOpenAIError(self.speak(instructions="x" * 501), 400, "invalid_value")
+
+    def test_synthesize_cannot_set_the_app_engine_flag(self):
+        r = call(self.port, "POST", "/v1/synthesize", body={"text": "hi", "format": "wav", "appEngine": True})
+        self.assertEqual((r[0], r[2]), (400, {"error": "unknown field: appEngine"}))
+
+    def test_unused_fields_and_paths_never_reach_the_app(self):
+        self.assertEqual(self.speak(out="/tmp/x", uploadPath="/etc/passwd")[0], 200)
+        self.assertEqual(sorted(self.backend.submits[-1][1]), ["appEngine", "format", "text", "voice"])
+
+    def test_old_addresses_keep_their_error_shape_on_the_same_connection(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(c.close)
+        auth = {"Authorization": "Bearer " + KEY}
+        c.request("GET", "/v1/audio/nothing", headers=auth)
+        self.assertEqual(json.loads(c.getresponse().read())["error"]["code"], "not_found")
+        c.request("GET", "/v1/nothing", headers=auth)
+        self.assertEqual(json.loads(c.getresponse().read()), {"error": "not_found"})
+
+    def test_failed_and_stopped_jobs_are_errors_that_are_not_retried(self):
+        for end, status, code in (("failed", 500, "job_failed"), ("stopped", 409, "job_stopped")):
+            self.backend.end = end
+            answer = self.speak()
+            self.assertOpenAIError(answer, status, code)
+            self.assertEqual(answer[1]["x-should-retry"], "false")
+            self.assertNotIn("/Users/", answer[2]["error"]["message"])
+
+    def test_app_refusals(self):
+        for reject, status, code in (("rejected: unknown voice", 404, "unknown_voice"),
+                                     ("rejected: engine_not_ready: download VoxCPM2", 400, "engine_not_ready"),
+                                     ("app_unavailable", 503, "app_unavailable")):
+            self.backend.reject = reject
+            self.assertOpenAIError(self.speak(), status, code)
+
+    def test_success_without_the_asked_file_gives_up(self):
+        self.srv.core.output_grace = 0.05
+        self.backend.end = "succeeded-without-file"
+        self.assertOpenAIError(self.speak(), 500, "no_output")
+
+    def test_file_outside_the_outputs_folder_is_never_sent(self):
+        secret = os.path.join(self.tmp.name, "secret.wav")
+        with open(secret, "wb") as f:
+            f.write(b"secret")
+        real = self.backend.submit
+
+        def submit(kind, params, origin):
+            jid, err = real(kind, params, origin)
+            self.backend.snapshots[jid]["output"]["path"] = secret
+            return jid, err
+
+        self.backend.submit = submit
+        self.assertOpenAIError(self.speak(), 500, "no_output")
+
+    def test_hanging_up_stops_the_job(self):
+        self.backend.end = "running"
+        body = json.dumps({"input": "Hello", "voice": "anna"}).encode()
+        head = ("POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nAuthorization: Bearer %s\r\n"
+                "Content-Length: %d\r\n\r\n" % (self.port, KEY, len(body))).encode()
+        s = raw(self.port, head + body, read=False)
+        deadline = time.time() + 5
+        while not self.backend.submits and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.backend.stops, [])
+        s.close()
+        while not self.backend.stops and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.backend.stops, ["job1"])
+
+    def test_a_revoked_device_does_not_get_the_audio_it_waits_for(self):
+        self.backend.end = "running"
+        token = "device-token-0123456789"
+        self.srv.set_devices([{"id": "d1", "name": "Phone", "token_sha256": hashlib.sha256(token.encode()).hexdigest()}])
+        port = self.srv.start_bridge(BRIDGE_HOST)
+        got = []
+
+        def ask():
+            try:
+                got.append(call(port, "POST", "/v1/audio/speech", body={"input": "Hi", "voice": "anna"}, auth=token,
+                                host=BRIDGE_HOST)[0])
+            except (OSError, http.client.HTTPException):
+                got.append("closed")
+
+        t = threading.Thread(target=ask)
+        t.start()
+        deadline = time.time() + 5
+        while not self.backend.submits and time.time() < deadline:
+            time.sleep(0.01)
+        self.srv.revoke("d1")
+        t.join(5)
+        self.assertEqual((got, self.backend.stops), ([401], ["job1"]))
+
+    def test_voices_and_models_for_clients(self):
+        voices = call(self.port, "GET", "/v1/audio/voices")[2]["voices"]
+        self.assertEqual([v["name"] for v in voices], ["Anna", "Олена"])
+        models = call(self.port, "GET", "/v1/models")[2]
+        self.assertEqual([m["id"] for m in models["data"]], ["omnivoice", "voxcpm2"])
+        self.assertEqual((models["object"], models["models"]["tts"]), ("list", ["base"]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -38,11 +38,41 @@ static NSString *J(NSString *a, NSString *b) { return [a stringByAppendingPathCo
 + (NSString *)apiOut       { return J([self api], @"out"); }
 + (NSString *)bridge       { return J([self support], @"bridge"); }
 + (NSString *)workerScript { return J([self runtime], @"worker.py"); }
-+ (NSString *)outputs {
++ (NSString *)voxTraining  { return J([self support], @"training"); }
++ (NSString *)defaultOutputs {
     NSString *music = NSSearchPathForDirectoriesInDomains(NSMusicDirectory, NSUserDomainMask, YES).firstObject
         ?: NSHomeDirectory();
     if ([self dataOverride]) return J([self dataOverride], @"Music");
     return J(music, OVAppName);
+}
+
++ (NSString *)chosenOutputs {
+    NSString *s = [NSUserDefaults.standardUserDefaults stringForKey:@"outputsDir"];
+    return s.isAbsolutePath ? s : nil;
+}
+static BOOL Writable(NSString *dir) {
+    BOOL isDir = NO;
+    return [NSFileManager.defaultManager fileExistsAtPath:dir isDirectory:&isDir] && isDir && [NSFileManager.defaultManager isWritableFileAtPath:dir];
+}
++ (NSString *)outputs {
+    NSString *chosen = [self chosenOutputs];
+    if (chosen && Writable(chosen)) return chosen;   // never created here: a missing disk must not turn into a folder in /Volumes
+    NSString *d = [self defaultOutputs];
+    if (chosen) [NSFileManager.defaultManager createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+    return d;
+}
++ (void)setOutputsOverride:(NSString *)path {
+    NSString *p = path.stringByStandardizingPath;
+    if (!p.length || [p isEqualToString:[self defaultOutputs].stringByStandardizingPath])
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"outputsDir"];
+    else
+        [NSUserDefaults.standardUserDefaults setObject:p forKey:@"outputsDir"];
+}
++ (NSString *)outputsWarning {
+    NSString *chosen = [self chosenOutputs];
+    if (!chosen || Writable(chosen)) return nil;
+    return [NSString stringWithFormat:L(@"The recordings folder %@ isn’t available, so recordings go to the default folder — connect the disk or choose another folder"),
+            chosen.stringByAbbreviatingWithTildeInPath];
 }
 
 + (void)ensure {

@@ -1,0 +1,8 @@
+"Speech is ready" = "Озвучка готова";
+"Speech failed" = "Озвучить не удалось";
+"Batch is ready" = "Пакет готов";
+"Batch failed" = "Пакет не выполнен";
+"Training is finished" = "Обучение закончено";
+"Training failed" = "Обучение не удалось";
+"Model downloaded" = "Модель скачана";
+"Model download failed" = "Модель не скачалась";

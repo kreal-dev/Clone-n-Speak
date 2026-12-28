@@ -1,8 +1,9 @@
-# Every push to main: the macOS, Windows and Linux apps are tested and built, and their files are published together as the
-# GitHub release v<version> (CFBundleShortVersionString in Sources/Info.plist: one version for every system). While the
-# version stays the same, each push replaces that release's files and moves its tag; a new version makes a new release, with
-# its section of CHANGELOG.md as the notes. Nothing is published unless all three apps were built and opened. Pull requests
-# are built and tested only.
+# Started by hand only (Actions → Build → Run workflow, or `gh workflow run build.yml`): a push or a pull request starts nothing,
+# so no build minutes go by themselves. Run tools/check_build.sh on a Mac first: it does here what can be done without GitHub.
+# The macOS, Windows and Linux apps are tested and built, and their files are published together as the GitHub release
+# v<version> (CFBundleShortVersionString in Sources/Info.plist: one version for every system). While the version stays the same,
+# each run on main replaces that release's files and moves its tag; a new version makes a new release, with its section of
+# CHANGELOG.md as the notes. Nothing is published unless all three apps were built and opened.
 #
 # Optional signing & notarization of the Mac app: these repository secrets
 #   MACOS_CERT_P12        base64 of a "Developer ID Application" .p12
@@ -12,9 +13,6 @@
 name: Build
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -27,6 +25,7 @@ concurrency:
 jobs:
   macos:
     runs-on: macos-15   # Apple Silicon runner
+    timeout-minutes: 30   # a hang is a failure within the half hour, not after six hours
     env:   # secrets can't be tested in `if:` directly
       MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
       APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -79,6 +78,7 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -95,6 +95,7 @@ jobs:
 
   linux:
     runs-on: ubuntu-22.04   # the oldest one: the app then runs on every newer system
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -122,16 +123,28 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - name: Install the engine the way the Setup page does, then run what needs no model
+      - name: Models of the speech check, kept between runs (about 5 GB per system)
+        uses: actions/cache@v4
+        with:
+          path: |
+            speech-cache/hub
+            speech-cache/engines
+          key: speech-${{ matrix.os }}-${{ hashFiles('Sources/cns_pins.py', 'desktop/app/models.py') }}
+      - name: Install the engine the way the Setup page does, then speak in another language through a narrator and Seed-VC
         shell: bash
+        timeout-minutes: 25
+        env:
+          HF_HUB_CACHE: ${{ github.workspace }}/speech-cache/hub
+          CNS_ENGINES_ROOT: ${{ github.workspace }}/speech-cache/engines
         run: |
           uv venv app-env --python 3.12
           source app-env/bin/activate 2>/dev/null || source app-env/Scripts/activate
           uv pip install -r desktop/requirements-app.txt
-          python desktop/tools/engine_check.py
+          python desktop/tools/engine_check.py --speech
 
   release:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

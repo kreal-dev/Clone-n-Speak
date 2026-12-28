@@ -40,6 +40,8 @@ COMPONENTS = [
     {"id": "rvc-train-32k", "title": "Training base, 32 kHz", "license": "MIT", "weights": ("rvc-train-32k",), "details": "For older or narrow recordings."},
     {"id": "seedvc", "title": "Seed-VC", "license": "GPL-3.0", "weights": (),
      "details": "Converts a recording into a voice you cloned, with no training."},
+    {"id": "stems-kim-vocal-2", "title": "Fast (MDX)", "license": "unverified", "weights": (), "stems": "kim-vocal-2",
+     "details": "Splits a song into voice and music, faster than Roformer. The author of these weights has published no license."},
     {"id": "stems-htdemucs", "title": "Stems (Demucs)", "license": "MIT", "weights": (), "stems": "htdemucs", "details": "Splits a song into vocals, drums, bass and the rest."},
     {"id": "stems-bs-roformer", "title": "Quality (Roformer)", "license": "unverified", "weights": (), "stems": "bs-roformer",
      "details": "The cleanest split into voice and music. The author of these weights has published no license."},

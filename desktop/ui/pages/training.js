@@ -1,13 +1,14 @@
 // Training: a VoxCPM2 LoRA from the user's recordings, in the layout of the Mac app's RVC training.
 import { AUDIO, L, S, act, active, avatar, badge, btn, card, check, clock, confirm, div, drop, field, fill, h, head, langOptions, model, nav, on, p, pick, progressLine, seg, select, set, slider, task, toast } from '../core.js';
-import { rvcTraining } from './trainrvc.js';
+import { folderDrop, rvcTraining } from './trainrvc.js';
 
-let files = [], report = null, name = '', cfg = { language: 'auto', steps: 600, rank: 32, lr: 1e-4 }, curve = [], kind = 'vox';
+let files = [], report = null, name = '', cfg = { language: 'auto', steps: 600, rank: 32, lr: 1e-4 }, curve = [], kind = null;
 
 export function page() {
   const root = div('page'), body = div('col');
   body.style.gap = '16px';
   const show = () => fill(body, kind === 'rvc' ? rvcTraining() : voxTraining());
+  kind ??= model('voxcpm2') ? 'vox' : 'rvc';   // until the user picks: what can be trained with what is installed
   if (S.jobs.some(j => j.kind === 'train' && active(j) && j.title.includes(' · RVC'))) kind = 'rvc';
   fill(root, head(L('Training'), L('Teach the app a voice from your own recordings.')), div('row', seg([['vox', L('For speech: VoxCPM2'), 'audio-lines'], ['rvc', L('For Convert and Realtime: RVC'), 'refresh-cw']], kind, v => { kind = v; show(); })), body);
   show();
@@ -17,8 +18,9 @@ export function page() {
 function voxTraining() {
   const root = div('col'), data = div('col'), review = div('col'), prog = div('col'), voices = div('list');
   const job = () => S.jobs.find(j => j.kind === 'train' && active(j) && j.extra && !j.title.includes(' · '));
-  const line = progressLine(job), chart = h('canvas.wave', { style: 'height: 130px' }), facts = p('muted small');
-  const refreshData = () => fill(data, drop(L('Drop recordings here, or click to choose files'), L('The more clean speech of one person, the better the voice. Files are copied, the originals stay where they are.'), f => { files.push(...f.filter(x => !files.includes(x))); report = null; refreshAll(); }, { multiple: true }),
+  const line = progressLine(job), chart = h('canvas.wave', { style: 'height: 130px' }), facts = p('muted small'), note = p('small warn');
+  const add = f => { files.push(...f.filter(x => !files.includes(x))); report = null; refreshAll(); };
+  const refreshData = () => fill(data, folderDrop(drop(L('Drop recordings here, or click to choose files'), L('The more clean speech of one person, the better the voice. Files are copied, the originals stay where they are.'), add, { multiple: true }), add),
     div('row', btn(L('Folder'), 'folder', async () => { const [d] = await pick({ directory: true }); if (d) { files.push(d); report = null; refreshAll(); } }), files.length > 0 && btn(L('Clear list'), 'x', () => { files = []; report = null; refreshAll(); })),
     field(L('Voice name'), h('input', { type: 'text', value: name, placeholder: 'my-voice', maxLength: 40, oninput: e => { name = e.target.value; } }), L('Letters, numbers, - and _ only. Spaces become _.')),
     files.length ? div('list', files.slice(0, 8).map(f => div('item', h('span.grow.ell', null, f.split(/[\\/]/).pop()), btn('', 'x', () => { files = files.filter(x => x !== f); report = null; refreshAll(); }, 'sm', L('Remove %@', f.split(/[\\/]/).pop())))), files.length > 8 && p('muted small', L('and %ld more files', files.length - 8))) : p('muted', L('No recordings yet.')));
@@ -50,13 +52,15 @@ function voxTraining() {
     curve.forEach(([s, l], i) => { const x = 6 + (s - x0) / Math.max(1, x1 - x0) * (w - 12), y = 10 + (hi - l) / Math.max(1e-6, hi - lo) * (hh - 20); i ? g.lineTo(x, y) : g.moveTo(x, y); });
     g.stroke();
   };
-  const progress = card('activity', L('Training progress'), null, line, chart, facts, p('muted small', L('Stop saves the voice as it is now; it can be continued later.')));
+  const progress = card('activity', L('Training progress'), null, line, note, chart, facts, p('muted small', L('Stop saves the voice as it is now; it can be continued later.')));
   const refreshProgress = () => {
     const j = job(), t = j?.extra?.train;
     progress.style.display = j ? '' : 'none';
     start.disabled = !!j;
     if (!j) return;
     if (t && t.step !== curve.at(-1)?.[0]) curve.push([t.step, t.loss]);
+    note.textContent = j.extra.resumed != null ? L('The last saved step is gone: continuing from step %ld.', j.extra.resumed) : '';
+    note.style.display = note.textContent ? '' : 'none';
     const d = j.extra.dataset;
     facts.textContent = [d && L('%ld phrases · %@', d.phrases, clock(d.seconds)), t && L('step %ld of %ld · loss %.3f · %@ left · video memory %@ GB', t.step, t.total, t.loss, clock(t.seconds_left), t.peak_gb)].filter(Boolean).join('   ');
     draw();
@@ -67,8 +71,8 @@ function voxTraining() {
       const id = S.models.items.find(m => m.kind === 'voxlora' && m.path?.startsWith(t.path))?.id, on1 = id && S.settings.voxLora === id;
       return div('item', avatar(t.title), h('div.grow', null, div('row', h('b', null, t.title), on1 && badge(L('in use'), 'ok'), !t.steps.length && badge(L('Unfinished'), 'warn')), p('muted small', [t.steps.length && L('%ld steps', t.steps.at(-1)), t.phrases && L('%ld phrases · %@', t.phrases, clock(t.seconds))].filter(Boolean).join(' · '))),
         id && btn(on1 ? L('Switch off') : L('Use'), null, async () => { await act('models.use', { kind: 'voxlora', id: on1 ? '' : id }); refreshVoices(); }, 'sm'), id && btn(L('Speak'), 'arrow-right', async () => { await set({ voxLora: id, engine: 'voxcpm2' }); nav('synth'); }, 'sm'),
-        t.resumable && btn(L('Continue training'), 'circle-plus', () => { curve = []; task('train.start', { name: t.name, steps: cfg.steps, lr: cfg.lr, rank: cfg.rank, resume: true }).then(refreshVoices); }, 'sm'), btn('', 'folder', () => act('reveal', { path: t.path }), 'sm', L('Show in Finder')),
-        btn('', 'trash-2', async () => { if (await confirm(L('Delete “%@”?', t.title), L('The files will be moved to the Trash.'), L('Delete'), true)) { await act('train.delete', { name: t.name }); refreshVoices(); } }, 'sm', L('Delete')));
+        !job() && t.resumable && btn(L('Continue training'), 'circle-plus', () => { curve = []; task('train.start', { name: t.name, steps: cfg.steps, lr: cfg.lr, rank: cfg.rank, resume: true }).then(refreshVoices); }, 'sm'), btn('', 'folder', () => act('reveal', { path: t.path }), 'sm', L('Show in Finder')),
+        !job() && btn('', 'trash-2', async () => { if (await confirm(L('Delete “%@”?', t.title), L('The files will be moved to the Trash.'), L('Delete'), true)) { await act('train.delete', { name: t.name }); refreshVoices(); } }, 'sm', L('Delete')));
     }) : p('muted', L('Trained voices and unfinished runs appear here.')));
   };
   const refreshAll = () => { refreshData(); refreshReview(); refreshProgress(); refreshVoices(); };
@@ -84,7 +88,8 @@ function voxTraining() {
       p('muted small', L('Needs an NVIDIA card with 12 GB, free of other programs. The app’s speech waits until the training ends.')), div('row', start)),
     progress, card('circle-play', L('Result'), null, voices));
   refreshAll();
-  on('job', root, () => refreshProgress());
+  let busy = !!job();   // Continue and Delete are for a quiet moment only
+  on('job', root, () => { refreshProgress(); if (!!job() !== busy) { busy = !busy; refreshVoices(); } });
   on('models', root, refreshVoices);
   new ResizeObserver(draw).observe(chart);
   return root;

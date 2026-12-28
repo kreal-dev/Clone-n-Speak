@@ -19,12 +19,14 @@ import secrets
 import shutil
 import sys
 import threading
+import time
 import traceback
 import urllib.parse
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from store import ROOT, WINDOWS, strings, support  # noqa: E402
+import notify  # noqa: E402
 
 UI = os.path.join(ROOT, "desktop", "ui")
 MAX_UPLOAD = 4 << 30
@@ -261,14 +263,14 @@ def has_webview2():
 INSTANCE = lambda: os.path.join(support(), "instance.json")  # noqa: E731
 
 
-def show_running():
-    """The app is open already: brings its window forward. False when nobody answers."""
+def show_running(page=None):
+    """The app is open already: brings its window forward, on `page` if given. False when nobody answers."""
     import http.client
     try:
         with open(INSTANCE(), encoding="utf-8") as f:
             d = json.load(f)
         c = http.client.HTTPConnection("127.0.0.1", int(d["port"]), timeout=3)
-        c.request("POST", "/api/call?k=" + d["key"], json.dumps({"op": "window.show"}), {"X-CNS": "1", "Content-Type": "application/json"})
+        c.request("POST", "/api/call?k=" + d["key"], json.dumps({"op": "window.show", "page": page}), {"X-CNS": "1", "Content-Type": "application/json"})
         return json.loads(c.getresponse().read()).get("ok") is True
     except (OSError, ValueError, KeyError, http.client.HTTPException):
         return False
@@ -306,20 +308,26 @@ def open_window(server, selftest=False):
     server.app.window = w
 
     def closing():
-        n = len(server.app.jobs.active())
-        if n and not w.create_confirmation_dialog("Clone'n'Speak", {
-                "ru": "Выполняются задачи: %d. Если выйти, они остановятся." % n}.get(s.ui_language(), "%d tasks are running. If you quit now, they are stopped." % n)):
+        app = server.app
+        n, on = len(app.jobs.active()), s["apiEnabled"] or app.bridge.state in ("starting", "running")
+        # the question is in the page: the system's one has two answers, and there is a third, to go on working minimised
+        if not app.quitting and (n or on) and server.hub.clients:
+            app.emit("closing", {"tasks": n, "api": bool(on)})
+            threading.Timer(0.1, app.op_window_show).start()   # not from here: this is the window's own thread
             return False
+        if app.wiped:
+            return True
         try:
             s.update({"window": {"w": int(w.width), "h": int(w.height)}})
         except Exception:
             pass
         return True
     w.events.closing += closing
+    w.events.minimized += lambda: server.app.op_window_focus(False)   # a minimised window may not tell its page
     if selftest:
         w.events.loaded += lambda: w.run_js(SELFTEST) and None
-        server.app.on_report = w.destroy
-        t = threading.Timer(float(os.environ.get("CNS_SELFTEST_SECONDS") or 240), w.destroy)
+        server.app.on_report = server.app.quit
+        t = threading.Timer(float(os.environ.get("CNS_SELFTEST_SECONDS") or 240), server.app.quit)
         t.daemon = True
         t.start()
     try:
@@ -337,16 +345,21 @@ def main():
     a.add_argument("--server", action="store_true", help="start only the server and print its address")
     a.add_argument("--port", type=int, default=0)
     a.add_argument("--selftest", metavar="FILE", help="open the window, visit every page, write what happened to FILE and quit (for the build)")
-    args = a.parse_args()
+    a.add_argument("link", nargs="?", help="a clonenspeak:<page> link (a click on a system notice)")
+    links = [x for x in sys.argv[1:] if x.startswith("clonenspeak:")]
+    args = a.parse_args(links[:1] if links else None)   # a link comes from outside: nothing beside it is taken as an option
+    page = notify.link_page(args.link)
     os.makedirs(support(), exist_ok=True)
     if sys.stdout is None or sys.stderr is None:  # started by pythonw: no console to write to
         sys.stdout = sys.stderr = open(os.path.join(support(), "app.log"), "w", encoding="utf-8", buffering=1)
     if WINDOWS:
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Kreal.CloneNSpeak")
-    if not args.server and not args.selftest and show_running():
+    if not args.server and not args.selftest and show_running(page):
         return
     server = Server(args.port)
+    if page:
+        server.url += "#" + page
     if not args.selftest:
         with open(INSTANCE(), "w", encoding="utf-8") as f:
             json.dump({"port": server.server_port, "key": server.key}, f)
@@ -366,7 +379,7 @@ def main():
             if not args.server:
                 import webbrowser
                 webbrowser.open(server.url)
-            threading.Event().wait()
+            server.app.done.wait()
     except KeyboardInterrupt:
         pass
     finally:
@@ -375,6 +388,19 @@ def main():
             os.remove(INSTANCE())
         except OSError:
             pass
+        if server.app.wiped:
+            sweep_rest(server.app)
+
+
+def sweep_rest(app):
+    """What was in use while the window was open: its web storage, and the log of a start without a console."""
+    if getattr(sys.stdout, "name", None) == os.path.join(support(), "app.log"):
+        sys.stdout.close()
+        sys.stdout = sys.stderr = open(os.devnull, "w")
+    for _ in range(10):   # the web view lets go of its files a moment after the window
+        if not app.sweep(("webview", "app.log")):
+            break
+        time.sleep(0.5)
 
 
 if __name__ == "__main__":

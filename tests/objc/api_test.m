@@ -123,8 +123,16 @@ static void testCloneAndConvertAreWhitelisted(void) {
     ASSERT(OVAPINormalizeConvert(@{@"uploadId": uid, @"model": @"zz"}, [NSSet setWithObject:@"m1"], [NSSet set], &err) == nil, "unknown model");
 }
 
+static void testAppEngineIsResolved(void) {
+    ASSERT([OVAPIResolveEngine(@{@"appEngine": @YES}, YES)[@"engine"] isEqual:@"voxcpm2"], "vox selected");
+    ASSERT([OVAPIResolveEngine(@{@"appEngine": @YES}, NO)[@"engine"] isEqual:@"omnivoice"], "omnivoice selected");
+    ASSERT([OVAPIResolveEngine(@{@"appEngine": @YES, @"engine": @"omnivoice"}, YES)[@"engine"] isEqual:@"omnivoice"], "asked for wins");
+    ASSERT(OVAPIResolveEngine(@{@"text": @"x"}, YES)[@"engine"] == nil, "/v1/synthesize is untouched");
+}
+
 int main(void) {
     @autoreleasepool {
+        testAppEngineIsResolved();
         testNewKeyFormatAndUniqueness();
         testUploadPathRejectsBadIds();
         testUploadPathStaysInsideUploadsDir();

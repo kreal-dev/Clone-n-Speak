@@ -247,6 +247,12 @@ static NSDictionary *stdinOf(OVProcessSpec *spec) {
     return [NSJSONSerialization JSONObjectWithData:spec.stdinData options:0 error:nil];
 }
 
+/// The folder as the kernel (and so the sandbox) names it: /private/var/…, /private/tmp/….
+static NSString *real(NSString *path) {
+    char buf[PATH_MAX];
+    return realpath(path.fileSystemRepresentation, buf) ? [NSString stringWithUTF8String:buf] : path;
+}
+
 static void testSpecForProKindRunsUnderSandbox(void) {
     NSString *root = tempDir();
     makeEnvs(root);
@@ -263,7 +269,7 @@ static void testSpecForProKindRunsUnderSandbox(void) {
     NSDictionary *sb = sandboxParts(s, &rest);
     ASSERT(sb && [sb[@"file"] hasSuffix:@"/sandbox/engine.sb"], "the one shared profile file");
     ASSERT([sb[@"NET"] isEqual:@"deny-ip"], "inference has no IP traffic");
-    ASSERT([sb[@"WORK"] isEqual:conv.workDirectory.stringByResolvingSymlinksInPath] && [sb[@"OUT"] isEqual:[OVPaths outputs].stringByResolvingSymlinksInPath]);
+    ASSERT([sb[@"WORK"] isEqual:real(conv.workDirectory)] && [sb[@"OUT"] isEqual:real([OVPaths outputs])]);
     for (NSString *k in @[@"ROOT1", @"ROOT2", @"ROOT3", @"ROOT4", @"DCACHE", @"DTEMP"]) ASSERT([sb[k] length] > 0, "%s is always given", k.UTF8String);
     ASSERT([rest[0] isEqual:py] && [rest[1] isEqual:@"-s"] && [rest[2] hasSuffix:@"/cns_rvc.py"] && [rest[3] isEqual:@"infer"],
            "%s", [s.arguments componentsJoinedByString:@" "].UTF8String);
@@ -290,7 +296,7 @@ static void testSpecForProKindRunsUnderSandbox(void) {
     NSArray *trainRest = nil;
     NSDictionary *tsb = sandboxParts(ts, &trainRest);
     ASSERT([trainRest[2] hasSuffix:@"/cns_train.py"] && [trainRest[3] isEqual:@"run"]);
-    ASSERT([tsb[@"ROOT1"] isEqual:[OVPaths rvcTraining].stringByResolvingSymlinksInPath] && [tsb[@"NET"] isEqual:@"deny-ip"], "training is writable, no IP");
+    ASSERT([tsb[@"ROOT1"] isEqual:real([OVPaths rvcTraining])] && [tsb[@"NET"] isEqual:@"deny-ip"], "training is writable, no IP");
     ASSERT([ts.environment[@"CNS_SANDBOXED"] isEqual:@"1"], "cns_train must not wrap its child again (no double sandbox)");
     OVJob *rt = submitted(jobs, OVProKindRealtime, @{@"model": @"/m", @"socket": @"/x/rt.sock"});
     OVProcessSpec *rs = [e specForKind:OVProKindRealtime job:rt];
@@ -301,7 +307,7 @@ static void testSpecForProKindRunsUnderSandbox(void) {
     OVJob *imp = submitted(jobs, OVProKindRvcImport, @{@"pth": @"/a.pth", @"name": @"v"});
     NSArray *impRest = nil;
     NSDictionary *isb = sandboxParts([e specForKind:OVProKindRvcImport job:imp], &impRest);
-    ASSERT([isb[@"ROOT1"] isEqual:[OVPaths rvcModels].stringByResolvingSymlinksInPath] && [isb[@"NET"] isEqual:@"deny-ip"]);
+    ASSERT([isb[@"ROOT1"] isEqual:real([OVPaths rvcModels])] && [isb[@"NET"] isEqual:@"deny-ip"]);
     ASSERT([ts.environment[@"APPLIO_LOGS_DIR"] isEqual:[root stringByAppendingPathComponent:@"training"]]);
 
     // network features: the same profile with NET=allow, writes only in work + outputs; the pro python inside it
@@ -310,7 +316,7 @@ static void testSpecForProKindRunsUnderSandbox(void) {
     OVProcessSpec *ys = [e specForKind:OVProKindYouTube job:yt];
     NSArray *ytRest = nil;
     NSDictionary *ysb = sandboxParts(ys, &ytRest);
-    ASSERT([ys.executable isEqual:@"/usr/bin/sandbox-exec"] && [ysb[@"NET"] isEqual:@"allow"] && [ysb[@"OUT"] isEqual:[OVPaths outputs].stringByResolvingSymlinksInPath]);
+    ASSERT([ys.executable isEqual:@"/usr/bin/sandbox-exec"] && [ysb[@"NET"] isEqual:@"allow"] && [ysb[@"OUT"] isEqual:real([OVPaths outputs])]);
     ASSERT([ysb[@"ROOT1"] isEqual:ysb[@"WORK"]] && [ysb[@"ROOT2"] isEqual:ysb[@"WORK"]], "no extra write folder");
     ASSERT([ytRest[0] isEqual:py] && [ytRest[2] hasSuffix:@"/cns_ytdl.py"] && [ytRest[3] isEqual:@"fetch"]);
     ASSERT([stdinOf(ys)[@"root"] isEqual:root] && [ys.environment[@"CNS_ENGINES_ROOT"] isEqual:root]);
@@ -324,23 +330,23 @@ static void testSpecForProKindRunsUnderSandbox(void) {
     NSArray *vRest = nil;
     NSDictionary *vsb = sandboxParts(vs, &vRest);
     ASSERT([vsb[@"NET"] isEqual:@"allow"] && [vRest[0] isEqual:pythonIn(root, @"edge")] && [vRest[3] isEqual:@"voices"]);
-    ASSERT([vsb[@"ROOT1"] isEqual:[root stringByAppendingPathComponent:@"edge"].stringByResolvingSymlinksInPath], "the voices cache folder is writable: %s", [vs.arguments componentsJoinedByString:@" "].UTF8String);
+    ASSERT([vsb[@"ROOT1"] isEqual:real([root stringByAppendingPathComponent:@"edge"])], "the voices cache folder is writable: %s", [vs.arguments componentsJoinedByString:@" "].UTF8String);
     ASSERT([vsb[@"ROOT2"] isEqual:vsb[@"WORK"]], "and nothing else");
     OVJob *fetch = submitted(jobs, OVProKindRvcFetch, @{@"url": @"https://x/y.zip", @"name": @"v"});
     NSDictionary *fsb = sandboxParts([e specForKind:OVProKindRvcFetch job:fetch], &rest);
-    ASSERT([fsb[@"NET"] isEqual:@"allow"] && [fsb[@"ROOT1"] isEqual:[OVPaths rvcModels].stringByResolvingSymlinksInPath]);
+    ASSERT([fsb[@"NET"] isEqual:@"allow"] && [fsb[@"ROOT1"] isEqual:real([OVPaths rvcModels])]);
     // installs: the same profile with NET=allow, writes in the engines folder, the uv cache and the uv Python folder
     OVProcessSpec *ins = [e specForKind:OVProKindEngineInstall job:submitted(jobs, OVProKindEngineInstall, @{@"components": @[@"pro-env"]})];
     NSArray *insRest = nil;
     NSDictionary *insb = sandboxParts(ins, &insRest);
-    ASSERT(insb && [insb[@"NET"] isEqual:@"allow"] && [insb[@"ROOT1"] isEqual:root.stringByResolvingSymlinksInPath], "writes the engines folder: %s", [ins.arguments componentsJoinedByString:@" "].UTF8String);
+    ASSERT(insb && [insb[@"NET"] isEqual:@"allow"] && [insb[@"ROOT1"] isEqual:real(root)], "writes the engines folder: %s", [ins.arguments componentsJoinedByString:@" "].UTF8String);
     ASSERT([insb[@"ROOT2"] hasSuffix:@"Library/Caches/uv"] && [insb[@"ROOT3"] hasSuffix:@"runtime/python"]);
     ASSERT([insRest[0] isEqual:@"/usr/bin/python3"] && [insRest[3] isEqual:@"install"] && ins.environment[@"CNS_SANDBOXED"]);
     // every engine process gets the folders its script may write results to
     NSArray *allowed = [s.environment[@"CNS_ALLOWED_ROOTS"] componentsSeparatedByString:@":"];
-    ASSERT([allowed containsObject:conv.workDirectory.stringByResolvingSymlinksInPath] && [allowed containsObject:[OVPaths outputs].stringByResolvingSymlinksInPath], "%s", [s.environment[@"CNS_ALLOWED_ROOTS"] UTF8String]);
-    ASSERT([ts.environment[@"CNS_ALLOWED_ROOTS"] containsString:[OVPaths rvcTraining].stringByResolvingSymlinksInPath]);
-    ASSERT(![[e specForKind:OVProKindRvcInfo job:submitted(jobs, OVProKindRvcInfo, @{})].environment[@"CNS_ALLOWED_ROOTS"] containsString:[OVPaths outputs].stringByResolvingSymlinksInPath], "no outputs for a kind without outputs");
+    ASSERT([allowed containsObject:real(conv.workDirectory)] && [allowed containsObject:real([OVPaths outputs])], "%s", [s.environment[@"CNS_ALLOWED_ROOTS"] UTF8String]);
+    ASSERT([ts.environment[@"CNS_ALLOWED_ROOTS"] containsString:real([OVPaths rvcTraining])]);
+    ASSERT(![[e specForKind:OVProKindRvcInfo job:submitted(jobs, OVProKindRvcInfo, @{})].environment[@"CNS_ALLOWED_ROOTS"] containsString:real([OVPaths outputs])], "no outputs for a kind without outputs");
     // not installed: no program (the job fails with a message, the gate card stops it before)
     [e applyStatus:status(@"shared", @{@"pro-env": @"notinstalled"})];
     OVProcessSpec *none = [e specForKind:OVProKindConvert job:conv];
@@ -412,6 +418,35 @@ static BOOL sandboxWorks(void) {
     t.arguments = @[@"-p", @"(version 1)(allow default)(deny network*)", @"/usr/bin/true"];
     t.standardError = NSFileHandle.fileHandleWithNullDevice;
     return [t launchAndReturnError:nil] && ([t waitUntilExit], t.terminationStatus == 0);
+}
+
+// M7: a data folder in /tmp or /var is written into the profile by its real path (/private/…), the one the kernel compares.
+// The real sandbox-exec and the shipped profile: the given folders are writable, their neighbour is not.
+static BOOL sandboxWrites(NSArray *profile, NSString *path) {
+    NSTask *t = [NSTask new];
+    t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/sandbox-exec"];
+    t.arguments = [profile arrayByAddingObjectsFromArray:@[@"/usr/bin/touch", path]];
+    t.standardError = NSPipe.pipe;
+    if (![t launchAndReturnError:nil]) return NO;
+    [t waitUntilExit];
+    BOOL wrote = t.terminationStatus == 0 && [NSFileManager.defaultManager fileExistsAtPath:path];
+    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    return wrote;
+}
+
+static void testSandboxAllowsFoldersUnderPrivate(void) {
+    char tmpl[] = "/private/tmp/cnsm7-XXXXXX";
+    ASSERT(mkdtemp(tmpl) != NULL);
+    NSString *base = @(tmpl), *fm_work = [base stringByAppendingPathComponent:@"work"], *other = [base stringByAppendingPathComponent:@"other"];
+    NSString *shortRoot = [[base substringFromIndex:@"/private".length] stringByAppendingPathComponent:@"root"];   // spelled /tmp/…
+    for (NSString *d in @[fm_work, other, shortRoot]) [NSFileManager.defaultManager createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+    NSArray *a = [OVEngines sandboxArgumentsWithFile:[OVEngines sandboxFile] net:@"deny-ip" work:fm_work out:nil roots:@[shortRoot]];
+    ASSERT(sandboxWrites(a, [fm_work stringByAppendingPathComponent:@"a"]), "%s", [a componentsJoinedByString:@" "].UTF8String);
+    ASSERT(sandboxWrites(a, [shortRoot stringByAppendingPathComponent:@"voices.json.tmp"]));
+    ASSERT(sandboxWrites(a, [NSTemporaryDirectory() stringByAppendingPathComponent:base.lastPathComponent]));   // DTEMP, under /var
+    ASSERT(!sandboxWrites(a, [other stringByAppendingPathComponent:@"a"]));
+    ASSERT(!sandboxWrites(a, [base stringByAppendingPathComponent:@"a"]));
+    [NSFileManager.defaultManager removeItemAtPath:base error:nil];
 }
 
 static void testSpecRunsThroughTheJobManager(void) {
@@ -505,7 +540,7 @@ static void testWorkerGuardBlocksModelLoading(void) {
     OVEngines *e = [OVEngines enginesWithRoot:root jobs:jobs mainPython:nil];
     // the production list, not a copy of it
     NSSet *list = [OVEngines modelLoadingCommands];
-    for (NSString *c in @[@"synth", @"clone", @"transcribe", @"prepare", @"train_voice", @"install_accent", @"enhance", @"sep_vocals", @"dfn_apply"])
+    for (NSString *c in @[@"synth", @"clone", @"transcribe", @"vox_sample", @"prepare", @"train_voice", @"install_accent", @"enhance", @"sep_vocals", @"dfn_apply"])
         ASSERT([list containsObject:c], "%s is guarded", c.UTF8String);
     for (NSString *c in @[@"hello", @"unload", @"analyze", @"quit"]) ASSERT(![list containsObject:c], "%s is not guarded", c.UTF8String);
     for (NSString *c in list) ASSERT([e guardMessageForRequest:@{@"cmd": c}] == nil, "no pro job: %s passes", c.UTF8String);
@@ -570,6 +605,7 @@ int main(void) {
         runCase(@"testPeakBytesFromStatus", ^{ testPeakBytesFromStatus(); });
         runCase(@"testSpecForProKindRunsUnderSandbox", ^{ testSpecForProKindRunsUnderSandbox(); });
         runCase(@"testSpecEnvironmentIsADictionary", ^{ testSpecEnvironmentIsADictionary(); });
+        runCase(@"testSandboxAllowsFoldersUnderPrivate", ^{ testSandboxAllowsFoldersUnderPrivate(); });
         runCase(@"testSpecRunsThroughTheJobManager", ^{ testSpecRunsThroughTheJobManager(); });
         runCase(@"testSocketConnectsThroughALongPath", ^{ testSocketConnectsThroughALongPath(); });
         runCase(@"testKindTableCoversTheContract", ^{ testKindTableCoversTheContract(); });

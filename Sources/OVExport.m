@@ -60,9 +60,77 @@ static NSString *Tail(NSString *s, NSUInteger n) {
     return s.length > n ? [@"…" stringByAppendingString:[s substringFromIndex:s.length - n]] : s;
 }
 
+// The track and the artist cns_tags.py wrote into a WAV (LIST INFO): {title, artist, comment}, only what is there.
+static NSDictionary<NSString *, NSString *> *WavTags(NSString *path) {
+    NSData *d = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    const uint8_t *b = d.bytes;
+    if (d.length < 12 || memcmp(b, "RIFF", 4) || memcmp(b + 8, "WAVE", 4)) return @{};
+    NSDictionary *names = @{@"INAM": @"title", @"IART": @"artist", @"ICMT": @"comment"};
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSUInteger at = 12; at + 8 <= d.length;) {
+        NSUInteger size = OSReadLittleInt32(b, at + 4), end = at + 8 + size;
+        if (end > d.length) break;
+        if (size >= 4 && !memcmp(b + at, "LIST", 4) && !memcmp(b + at + 8, "INFO", 4)) {
+            for (NSUInteger i = at + 12; i + 8 <= end;) {
+                NSUInteger n = OSReadLittleInt32(b, i + 4);
+                if (i + 8 + n > end) break;
+                NSString *key = [[NSString alloc] initWithBytes:b + i length:4 encoding:NSASCIIStringEncoding];
+                NSString *text = [[NSString alloc] initWithBytes:b + i + 8 length:strnlen((const char *)b + i + 8, n) encoding:NSUTF8StringEncoding];
+                if (key && names[key] && text.length) out[names[key]] = text;
+                i += 8 + n + (n & 1);
+            }
+        }
+        at = end + (size & 1);
+    }
+    return out;
+}
+
+// Puts the tags into a FLAC as a VORBIS_COMMENT block right after STREAMINFO, in place of the encoder's own block.
+static void TagFLAC(NSString *path, NSDictionary<NSString *, NSString *> *tags) {
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    const uint8_t *b = d.bytes;
+    if (!tags.count || d.length < 42 || memcmp(b, "fLaC", 4)) return;
+    NSMutableData *comment = [NSMutableData data];
+    void (^add)(NSString *) = ^(NSString *s) {
+        NSData *t = [s dataUsingEncoding:NSUTF8StringEncoding];
+        uint32_t n = OSSwapHostToLittleInt32((uint32_t)t.length);
+        [comment appendBytes:&n length:4];
+        [comment appendData:t];
+    };
+    add(@"Clone'n'Speak");
+    uint32_t count = OSSwapHostToLittleInt32((uint32_t)tags.count);
+    [comment appendBytes:&count length:4];
+    for (NSString *key in @[@"title", @"artist", @"comment"])
+        if (tags[key]) add([NSString stringWithFormat:@"%@=%@", key.uppercaseString, tags[key]]);
+    NSMutableArray<NSData *> *blocks = [NSMutableArray array];
+    NSUInteger at = 4;
+    for (BOOL last = NO; !last;) {
+        if (at + 4 > d.length) return;
+        NSUInteger n = (NSUInteger)b[at + 1] << 16 | b[at + 2] << 8 | b[at + 3];
+        if (at + 4 + n > d.length) return;
+        last = b[at] & 0x80;
+        if ((b[at] & 0x7f) != 4) [blocks addObject:[d subdataWithRange:NSMakeRange(at, 4 + n)]];
+        at += 4 + n;
+    }
+    if (!blocks.count || comment.length >= 1 << 24) return;
+    uint8_t head[4] = {4, (uint8_t)(comment.length >> 16), (uint8_t)(comment.length >> 8), (uint8_t)comment.length};
+    NSMutableData *block = [NSMutableData dataWithBytes:head length:4];
+    [block appendData:comment];
+    [blocks insertObject:block atIndex:1];
+    NSMutableData *out = [NSMutableData dataWithBytes:"fLaC" length:4];
+    [blocks enumerateObjectsUsingBlock:^(NSData *x, NSUInteger i, __unused BOOL *stop) {
+        NSMutableData *m = [x mutableCopy];
+        uint8_t *first = m.mutableBytes;
+        *first = (uint8_t)((*first & 0x7f) | (i == blocks.count - 1 ? 0x80 : 0));
+        [out appendData:m];
+    }];
+    [out appendData:[d subdataWithRange:NSMakeRange(at, d.length - at)]];
+    [out writeToFile:path atomically:YES];
+}
+
 // AVAudioFile leaves ~60 KB of reserved space in front of the audio in an M4A. A passthrough re-mux (no re-encode)
 // drops it. Best effort: on any failure the original file stays.
-static void CompactM4A(NSString *path) {
+static void CompactM4A(NSString *path, NSDictionary<NSString *, NSString *> *tags) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *tmp = [path stringByAppendingString:@".tmp.m4a"];
     [fm removeItemAtPath:tmp error:nil];
@@ -71,6 +139,16 @@ static void CompactM4A(NSString *path) {
     if (!s) return;
     s.outputURL = [NSURL fileURLWithPath:tmp];
     s.outputFileType = AVFileTypeAppleM4A;
+    NSDictionary *ids = @{@"title": AVMetadataCommonIdentifierTitle, @"artist": AVMetadataCommonIdentifierArtist, @"comment": AVMetadataIdentifieriTunesMetadataUserComment};
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSString *key in tags) {
+        AVMutableMetadataItem *item = [AVMutableMetadataItem metadataItem];
+        item.identifier = ids[key];
+        item.value = tags[key];
+        item.extendedLanguageTag = @"und";
+        [items addObject:item];
+    }
+    if (items.count) s.metadata = items;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     [s exportAsynchronouslyWithCompletionHandler:^{ dispatch_semaphore_signal(sem); }];
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
@@ -311,6 +389,12 @@ static NSString *ExtensionFor(OVExportFormat f) {
 
     switch (f) {
         case OVExportWAV: {
+            if ([src.pathExtension caseInsensitiveCompare:@"wav"] != NSOrderedSame) {   // FLAC, M4A or MP3 (stems, converted voices): decoded
+                NSDictionary *s = @{AVFormatIDKey: @(kAudioFormatLinearPCM), AVSampleRateKey: @(rate), AVNumberOfChannelsKey: @(ch),
+                                    AVLinearPCMBitDepthKey: @(bits), AVLinearPCMIsFloatKey: @NO, AVLinearPCMIsBigEndianKey: @NO};
+                ok = [self encodeNative:in to:part settings:s error:&why];
+                break;
+            }
             NSError *e = nil;
             ok = [fm copyItemAtPath:src toPath:part error:&e];
             if (!ok) why = e.localizedDescription;
@@ -366,7 +450,8 @@ static NSString *ExtensionFor(OVExportFormat f) {
         }
     }
     in = nil;
-    if (ok && (f == OVExportM4A || f == OVExportALAC)) CompactM4A(part);
+    if (ok && (f == OVExportM4A || f == OVExportALAC)) CompactM4A(part, WavTags(src));   // MP3 and OGG: ffmpeg carries them over
+    if (ok && f == OVExportFLAC) TagFLAC(part, WavTags(src));
 
     if (!ok) {
         [fm removeItemAtPath:part error:nil];

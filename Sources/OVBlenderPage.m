@@ -81,13 +81,14 @@ static NSString *OVBlendProblem(OVBlendModel *a, OVBlendModel *b) {
 @property NSTextField *infoA, *infoB, *nameField, *problemLabel, *statusLabel, *resultLabel, *previewFile;
 @property NSView *badgeHostA, *badgeHostB;
 @property OVSliderRow *ratioRow;
-@property NSButton *blendButton, *stopButton, *previewButton, *saveButton, *discardButton, *chooseButton;
+@property NSButton *blendButton, *stopButton, *previewButton, *saveButton, *discardButton, *chooseButton, *useButton;
 @property NSProgressIndicator *bar;
 @property NSView *bodyStack, *emptyState, *resultCard;
 @property OVPlayerBar *player;
 @property (weak) OVJob *job;
 @property (copy) NSString *resultFolder, *resultName, *previewSource, *previewTrimmed, *previewOutput;
 @property BOOL gateReady, busy, nameEdited, resultAlready;
+@property (copy) NSString *savedFolder;   // the kept voice "Convert with this voice" goes to
 @property NSTextField *nameWarning;
 @end
 
@@ -153,7 +154,10 @@ static NSString *OVBlendProblem(OVBlendModel *a, OVBlendModel *b) {
     self.bar.hidden = YES;
     self.statusLabel = OVWrapLabel(@"", 13, OVColor(OVRoleMuted));
     self.statusLabel.hidden = YES;
-    NSView *run = OVFillStack(@[OVHStack(@[self.blendButton, self.stopButton, OVSpacer()], 8), self.bar, self.statusLabel], 10);
+    self.useButton = OVPrimaryButton(L(@"Convert with this voice"), self, @selector(useInConvert:));
+    self.useButton.hidden = YES;
+    NSView *run = OVFillStack(@[OVHStack(@[self.blendButton, self.stopButton, OVSpacer()], 8), self.bar, self.statusLabel,
+                                OVHStack(@[self.useButton, OVSpacer()], 8)], 10);
     NSView *cardRun = OVStepCardWithAccessory(0, @"square.stack.3d.up", L(@"Create the voice"), OVProBadge(), run);
 
     // The result: preview, then keep or throw away.
@@ -245,6 +249,7 @@ static NSString *OVBlendProblem(OVBlendModel *a, OVBlendModel *b) {
     self.stopButton.hidden = !self.busy;
     BOOL haveResult = self.resultFolder != nil;
     self.resultCard.hidden = !haveResult;
+    self.useButton.hidden = !self.savedFolder || self.busy;
     self.previewButton.enabled = haveResult && !self.busy && self.gateReady && (self.previewSource.length > 0);
     self.chooseButton.enabled = !self.busy;
     self.saveButton.enabled = discardable(self);
@@ -291,6 +296,7 @@ static BOOL discardable(OVBlenderPage *p) { return p.resultFolder != nil && !p.b
     if (!name.length) return;
     [self removePreviewFiles];
     self.resultFolder = nil;
+    self.savedFolder = nil;
     self.resultAlready = NO;
     self.player.hidden = YES;
     NSDictionary *req = @{@"model_a": a.folder, @"model_b": b.folder, @"ratio": @(self.ratioRow.value), @"name": name};
@@ -426,9 +432,20 @@ static BOOL discardable(OVBlenderPage *p) { return p.resultFolder != nil && !p.b
     [self.player stopIfPlayingThis];
     [self removePreviewFiles];
     NSString *name = self.resultName ?: @"";
+    self.savedFolder = self.resultFolder;
     self.resultFolder = nil;
     self.player.hidden = YES;
     [self setBusy:NO status:[NSString stringWithFormat:L(@"Saved ‘%@’. It is on the Models page and in Convert."), name]];
+}
+
+- (void)useInConvert:(id)sender {
+    NSString *model = self.savedFolder.lastPathComponent;
+    if (!model.length) return;
+    // the same hand-over the Training page uses: the default for a page not built yet, the notification for a built one
+    [NSUserDefaults.standardUserDefaults setObject:model forKey:@"OVConvertPendingRvcModel"];
+    [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"convert.clone"];
+    [NSNotificationCenter.defaultCenter postNotificationName:@"OVTrainingTryInConvert" object:nil userInfo:@{@"model": model}];
+    OVNavigate(@"convert");
 }
 
 - (void)discard:(id)sender {

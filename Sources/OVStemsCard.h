@@ -40,4 +40,8 @@ typedef NS_ENUM(NSInteger, OVStemsKind) { OVStemsKindVocals, OVStemsKindStems, O
 /// `preselectedPath` is loaded as the input when given.
 NSView *OVStemsCard(NSWindow *_Nullable host, NSString *_Nullable preselectedPath);
 
+/// "Save as…" for a result file (Separation and Convert): the file's own format is copied, another one, picked by the
+/// extension typed, goes through OVExport. `status` gets the lines to show, on the main thread; nothing when cancelled.
+void OVSaveAudioAs(NSString *src, void (^status)(NSString *line));
+
 NS_ASSUME_NONNULL_END

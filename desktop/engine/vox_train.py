@@ -1,4 +1,4 @@
-"""Trains a VoxCPM2 LoRA on the phrases dataset.py prepared: `python vox_train.py` with one JSON request on stdin.
+"""Trains a VoxCPM2 LoRA on the phrases cns_dataset.py prepared: `python vox_train.py` with one JSON request on stdin.
 
 The loop of VoxCPM's own scripts/train_voxcpm_finetune.py (Apache-2.0) cut down to one graphics card and a small set:
   - the frozen model is kept in bfloat16 and only the LoRA layers in float32, so it fits a 12 GB card (the original
@@ -27,6 +27,26 @@ def lr_at(step, total, warmup, base):
     if step < warmup:
         return base * (step + 1) / warmup
     return base * 0.5 * (1 + math.cos(math.pi * (step - warmup) / max(1, total - warmup)))
+
+
+def resume_point(out, load):
+    """Where a stopped run goes on from: (step folder, step, optimizer state or None); None when no saved step is left.
+    As on a Mac (Sources/cns_vox_train.py): the step the optimizer was saved with may have been deleted since, then the newest
+    step still on disk is taken, with a fresh optimizer."""
+    def whole(folder):
+        return os.path.isfile(os.path.join(folder, "lora_weights.safetensors"))
+
+    state = os.path.join(out, "optimizer.pt")
+    if os.path.isfile(state):
+        saved = load(state)
+        if whole(saved["folder"]):
+            return saved["folder"], int(saved["step"]), saved["optimizer"]
+    steps = [(int(name[5:]), os.path.join(out, name)) for name in (os.listdir(out) if os.path.isdir(out) else [])
+             if name.startswith("step-") and name[5:].isdigit() and whole(os.path.join(out, name))]
+    if not steps:
+        return None
+    step, folder = max(steps)
+    return folder, step, None
 
 
 def save(model, cfg, out_dir, step, opt, base):
@@ -61,8 +81,6 @@ def main():
     every = int(req.get("save_every") or max(100, steps // 4))
     stop_file = os.path.join(out, "stop")
     os.makedirs(out, exist_ok=True)
-    if os.path.exists(stop_file):
-        os.remove(stop_file)
     random.seed(7), torch.manual_seed(7)
 
     proto.status("Loading VoxCPM2…")
@@ -101,12 +119,17 @@ def main():
     params = [p for n, p in model.named_parameters() if "lora_" in n]
     opt = torch.optim.AdamW(params, lr=base_lr, weight_decay=0.01)
     start = 0
-    state = os.path.join(out, "optimizer.pt")
-    if req.get("resume") and os.path.isfile(state):
-        saved = torch.load(state, map_location="cuda", weights_only=True)
-        model.load_lora_weights(saved["folder"], device="cuda")
-        opt.load_state_dict(saved["optimizer"])
-        start = int(saved["step"])
+    if req.get("resume"):
+        point = resume_point(out, lambda path: torch.load(path, map_location="cuda", weights_only=True))
+        if point is None:
+            proto.fail("No saved steps are left: start the training again.")
+            return 1
+        folder_from, start, state = point
+        if state is None:
+            proto.emit("note", step=start)   # stays on the page for the whole run
+        model.load_lora_weights(folder_from, device="cuda")
+        if state is not None:
+            opt.load_state_dict(state)
     accum = max(1, 4 // batch)
     warmup = min(50, max(1, steps // 10))
     total = start + steps

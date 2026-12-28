@@ -25,7 +25,8 @@ MAX_FILES = 2000
 MAX_STR = 200
 DEFAULT_TIMEOUT = 600
 MAX_TIMEOUT = 3600
-INPUT_TYPES = ("audio", "text", "number", "choice")
+INPUT_TYPES = ("audio", "files", "text", "number", "choice")
+MAX_PICKED = 200   # files of one "files" input
 PERMISSIONS = ("network",)
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 # Programs a plugin must not start: they reach outside the sandbox through LaunchServices, Apple Events, launchd, the
@@ -92,7 +93,7 @@ def _input(a_id, raw):
             if raw["default"] not in ch:
                 raise PluginError("plugin.json: default of %s is not one of its choices" % where)
             out["default"] = raw["default"]
-    elif "default" in raw:
+    elif "default" in raw and typ != "files":
         if not isinstance(raw["default"], str):
             raise PluginError("plugin.json: default of %s must be text" % where)
         out["default"] = raw["default"]
@@ -188,12 +189,44 @@ def validate_inputs(action, inputs):
             if v not in spec["choices"]:
                 raise PluginError("Input \"%s\" is not one of the choices" % spec["label"])
         elif typ == "audio":
-            if not isinstance(v, str) or not v.strip() or len(v) > 4096 or "\0" in v:
+            if not _is_path(v):
                 raise PluginError("Input \"%s\" must be a file path" % spec["label"])
+        elif typ == "files":
+            v = _files(v, spec["label"])
         else:
             if not isinstance(v, str) or len(v) > 100000:
                 raise PluginError("Input \"%s\" must be text" % spec["label"])
         out[name] = v
+    return out
+
+
+def _is_path(v):
+    return isinstance(v, str) and bool(v.strip()) and len(v) <= 4096 and "\0" not in v
+
+
+def _files(v, label):
+    """Several files: paths, or {path, text, voice, date} for takes of the history (the app fills those in).
+    The plugin always gets the objects."""
+    if not isinstance(v, list) or not v or len(v) > MAX_PICKED:
+        raise PluginError("Input \"%s\" must be a list of 1 to %d files" % (label, MAX_PICKED))
+    out = []
+    for item in v:
+        item = item if isinstance(item, dict) else {"path": item}
+        if not _is_path(item.get("path")):
+            raise PluginError("Input \"%s\" must be a list of file paths" % label)
+        out.append({k: str(item.get(k) or "")[:2000] for k in ("path", "text", "voice", "date")})
+    return out
+
+
+def input_paths(action, values):
+    """Every file the run was given (the sandbox opens exactly these for reading)."""
+    out = []
+    for i in action.get("inputs", []):
+        v = values.get(i["name"])
+        if i["type"] == "audio" and v:
+            out.append(v)
+        elif i["type"] == "files" and isinstance(v, list):
+            out += [x.get("path") if isinstance(x, dict) else x for x in v]
     return out
 
 
@@ -289,6 +322,51 @@ def install(src_folder, plugins_dir):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return pid
+
+
+# The plugins that come with the app (docs/examples/included), in the order the page shows them.
+INCLUDED = ("split-pauses", "reels-sound", "sort-takes", "article-link")
+
+
+def included(bundle, plugins_dir, marks):
+    """What the app brings and what of it is added. `marks` = {id: checksum of the copy the app itself added}.
+
+    A copy the app added and nobody changed since is replaced when the app brings another version (an app update).
+    state: absent, added, changed (edited by the user: an ordinary plugin now), other (someone else's with this id)."""
+    out = []
+    for pid in INCLUDED:
+        src = os.path.join(bundle, pid)
+        try:
+            m, digest = load_manifest(src), folder_digest(src)
+        except (PluginError, OSError):
+            continue
+        item = {"id": pid, "source": src, "digest": digest, "state": "absent", "updated": False, "manifest": m}
+        dest = os.path.join(plugins_dir, pid)
+        if os.path.isdir(dest):
+            try:
+                have = folder_digest(dest)
+            except (PluginError, OSError):
+                have = None
+            mark = (marks or {}).get(pid)
+            if have == digest:
+                item["state"] = "added"
+            elif mark and have == mark:
+                old = tempfile.mkdtemp(prefix=".old-", dir=plugins_dir)
+                kept = os.path.join(old, pid)
+                try:
+                    os.rename(dest, kept)   # fails on Windows while the folder is open: the old copy then stays
+                    install(src, plugins_dir)
+                    item.update(state="added", updated=True)
+                except (PluginError, OSError):
+                    if os.path.isdir(kept):
+                        os.rename(kept, dest)
+                    item["state"] = "changed"
+                finally:
+                    shutil.rmtree(old, ignore_errors=True)
+            else:
+                item["state"] = "changed" if mark else "other"
+        out.append(item)
+    return out
 
 
 def build_env(parent, work_dir, data_dir, token=None):
@@ -407,6 +485,7 @@ def sandbox_available():
 # --- command line for the app (the app has no other way to call this module) --------------------------------------
 # python cns_plugins.py list <plugins_dir>
 # python cns_plugins.py install <src_folder> <plugins_dir>
+# python cns_plugins.py included <bundle_dir> <plugins_dir> <marks json>
 # python cns_plugins.py digest <folder>
 # python cns_plugins.py launch <python> <host> <plugin_dir> <action> <work_dir> <data_dir> <allow_network 0|1> <profile> [input files...]
 # Prints one JSON value on stdout; {"error": "..."} on a refused request.
@@ -460,6 +539,8 @@ def _cli(argv):
             res = list_plugins(argv[1])
         elif cmd == "install":
             res = {"id": install(argv[1], argv[2])}
+        elif cmd == "included":
+            res = included(argv[1], argv[2], json.loads(argv[3]))
         elif cmd == "digest":
             res = {"digest": folder_digest(argv[1])}
         elif cmd == "launch":

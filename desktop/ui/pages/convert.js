@@ -170,11 +170,24 @@ export function convert() {
 const takeRow = (path, seconds) => div('row nowrap', playBtn(fileURL(path)), h('div.grow', null, wave(fileURL(path), { cls: 'thin' })), h('span.muted.small.num', null, clock(seconds)));
 
 // ---------------------------------------------------------------- Voice Blender
-const mix = { a: null, b: null, ratio: 0.5, name: '', edited: false, jobId: null, busy: false, result: null, note: '' };
+const mix = { a: null, b: null, ratio: 0.5, name: '', edited: false, jobId: null, busy: false, result: null, note: '',
+  test: null, heard: null, previewId: null, previewing: false, saved: false };
 let repaintMix = () => {};
 
+async function blendPreview() {
+  const id = mix.result.id;
+  Object.assign(mix, { previewing: true, heard: null, note: '', previewId: null });
+  repaintMix();
+  const r = await task('rvc.preview', { id, path: mix.test }, j => { mix.previewId = j; repaintMix(); });
+  mix.previewing = false;
+  const j = S.jobs.find(x => x.id === mix.previewId);
+  if (r && mix.result?.id === id) mix.heard = r;
+  else if (!r && j) mix.note = j.state === 'failed' ? L(j.error || 'The preview couldn’t be made.') : L('Stopped.');
+  repaintMix();
+}
+
 async function blendRun(args) {
-  Object.assign(mix, { busy: true, result: null, note: '', jobId: null });
+  Object.assign(mix, { busy: true, result: null, note: '', jobId: null, heard: null, saved: false });
   repaintMix();
   const r = await task('rvc.blend', args, id => { mix.jobId = id; repaintMix(); });
   mix.busy = false;
@@ -186,7 +199,7 @@ async function blendRun(args) {
 
 export function blender() {
   const root = div('page'), body = div('col'), gate = engineGate(['rvc'], () => update());
-  const line = progressLine(() => S.jobs.find(j => j.id === mix.jobId));
+  const line = progressLine(() => S.jobs.find(j => j.id === (mix.previewing ? mix.previewId : mix.jobId)));
   const models = () => [...S.rvc].sort((x, y) => x.name.localeCompare(y.name, S.language, { numeric: true }));
   const pair = () => [S.rvc.find(m => m.id === mix.a), S.rvc.find(m => m.id === mix.b)];
   const name = h('input', { type: 'text', maxLength: 60, placeholder: L('my-blend'), 'aria-label': L('Name of the new voice'), oninput: () => { mix.name = name.value; mix.edited = true; update(); } });
@@ -231,6 +244,24 @@ export function blender() {
       p('muted small', m ? [m.version, m.sampleRate > 0 && m.sampleRate / 1000 + ' kHz', m.epoch > 0 && L('%ld epochs', m.epoch), m.hasIndex ? L('with index') : L('no index')].filter(Boolean).join(' · ') : ''));
   }
 
+  // heard first, then kept or thrown away (OVBlenderPage.m); one that already existed is never deleted
+  function resultCard() {
+    const r = mix.result, convertNow = btn(L('Convert with this voice'), 'refresh-cw', async () => { await set({ convert: { ...S.settings.convert, model: r.id, clone: false } }); nav('convert'); }, 'cta');
+    if (r.already || mix.saved) return card('check', L('Result'), null, p('', L(r.already ? '‘%@’ already existed: these two voices with this ratio were blended before. Nothing was changed.' : 'Saved ‘%@’. It is on the Models page and in Convert.', r.name)), div('row', convertNow));
+    const hearIt = btn(L('Hear the blend'), 'play', blendPreview);
+    hearIt.disabled = !mix.test || mix.previewing || !ready('rvc');
+    return card('check', L('Result'), null, p('', L('‘%@’ is ready.', r.name)), p('muted small', L('The new voice is already on the Models page. Keep it, or discard it.')),
+      field(L('Test recording'), div('col', p('muted small', mix.test ? base(mix.test) : ''), div('row',
+        btn(L('Choose a test recording…'), 'file-up', async () => { const [f] = await pick({ types: TYPES }); if (f) { mix.test = f; mix.heard = null; refresh(); } }), hearIt)), L('Preview converts its first 5 seconds through the new voice.')),
+      mix.heard && div('row', playBtn(fileURL(mix.heard.source)), h('span.muted.small', null, L('Original')), playBtn(fileURL(mix.heard.path)), h('span.muted.small', null, L('Result'))),
+      div('row', btn(L('Save'), 'check', () => { mix.saved = true; mix.heard = null; refresh(); }, 'cta'), btn(L('Discard'), 'trash-2', async () => {
+        await act('rvc.delete', { id: r.id });
+        if (S.rvc.some(m => m.id === r.id)) return;
+        Object.assign(mix, { result: null, heard: null, note: L('Discarded. The new voice was deleted.') });
+        refresh();
+      })));
+  }
+
   function refresh() {
     const list = models();
     if (!list.length) return fill(body, empty('layers', L('No voice models yet'), L('Blending needs two voice models. Import or train them first; they appear here.'), btn(L('Models…'), 'package', () => nav('models'), 'cta')));
@@ -238,8 +269,7 @@ export function blender() {
     if (!list.some(m => m.id === mix.b)) mix.b = (list.find(m => m.id !== mix.a) || list[0]).id;
     const ratio = slider(L('Blend ratio'), { min: 0, max: 1, step: 0.05, value: mix.ratio, def: 0.5, fmt: v => v.toFixed(2) }, v => { mix.ratio = v; update(); });
     ratio.addEventListener('input', e => { if (e.target.type === 'range') { mix.ratio = +e.target.value; update(); } });
-    fill(out, mix.result && S.rvc.some(m => m.id === mix.result.id) && card('check', L('Result'), null, p('', L(mix.result.already ? '‘%@’ already existed: these two voices with this ratio were blended before. Nothing was changed.' : '‘%@’ is ready.', mix.result.name)),
-      div('row', btn(L('Convert with this voice'), 'refresh-cw', async () => { await set({ convert: { ...S.settings.convert, model: mix.result.id, clone: false } }); nav('convert'); }, 'cta'))));
+    fill(out, mix.result && S.rvc.some(m => m.id === mix.result.id) && resultCard());
     fill(body,
       div('cols wide', voiceCard('a', L('Voice A'), L('Choose an installed voice model. Add models on the Models page.')), voiceCard('b', L('Voice B'), L('Both voices must share the same version and sample rate.'))),
       card('sliders-horizontal', L('Blend'), null, field(L('Name'), name, L('The new voice is saved under this name.')), warning, div('col', ratio, shares, p('muted small', L('How much of voice A to keep. The rest comes from voice B.'))),

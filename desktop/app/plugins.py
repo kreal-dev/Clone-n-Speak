@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -15,7 +16,7 @@ import cns_plugin_relay as relay
 import cns_plugins as P
 import jobs as J
 import runtime
-from store import SOURCES, WINDOWS, folder, read_json, support, wav_seconds, write_json
+from store import History, SOURCES, WINDOWS, folder, read_json, support, wav_seconds, write_json
 
 
 class Plugins:
@@ -23,6 +24,53 @@ class Plugins:
         self.app, self.root = app, folder("plugins")
         self.trust_path = os.path.join(support(), "plugins.json")
         self._bwrap = None
+        self.bundle = os.path.join(os.path.dirname(SOURCES), "docs", "examples", "included")
+        self.marks_path = os.path.join(support(), "plugins-included.json")   # id -> checksum of the copy the app added
+        self._included, self._lock = None, threading.RLock()
+
+    # ------------------------------------------------------------ the plugins that come with the app
+    def included(self, again=False):
+        """cns_plugins.included(); once per start it also replaces the untouched copies after an app update."""
+        with self._lock:
+            if self._included is None or again:
+                marks = read_json(self.marks_path, {})
+                found, trusted = P.included(self.bundle, self.root, marks), read_json(self.trust_path, {})
+                for i in (i for i in found if i["updated"]):
+                    t = trusted.get(i["id"])
+                    if t and t.get("digest") == marks.get(i["id"]):   # agreed to the old one: the new one is the app's too
+                        t["digest"] = i["digest"]
+                    marks[i["id"]] = i["digest"]
+                if any(i["updated"] for i in found):
+                    write_json(self.marks_path, marks)
+                    write_json(self.trust_path, trusted)
+                self._included = found
+            return self._included
+
+    def add(self, pid, network):
+        """One press: install the included plugin, trust it and turn plugins on."""
+        with self._lock:
+            item = next((i for i in self.included(True) if i["id"] == pid), None)
+            if item is None or item["state"] in ("other", "changed"):
+                raise ValueError("Another plugin with this name is installed. Remove it first.")
+            if item["state"] == "absent":
+                P.install(item["source"], self.root)
+            write_json(self.marks_path, dict(read_json(self.marks_path, {}), **{pid: item["digest"]}))
+            if not self.app.settings["pluginsEnabled"]:   # nothing of someone else's starts working again by this press
+                ours = {i["id"] for i in self.included(True) if i["state"] == "added"}
+                write_json(self.trust_path, {k: v for k, v in read_json(self.trust_path, {}).items() if k in ours})
+            self.trust(pid, True, network and "network" in item["manifest"]["permissions"])
+            self.app.settings.update({"pluginsEnabled": True})
+            self.included(True)
+
+    def forget(self, pid):
+        marks = read_json(self.marks_path, {})
+        if marks.pop(pid, None):
+            write_json(self.marks_path, marks)
+        self._included = None
+
+    def shelf(self):
+        return [{"id": i["id"], "name": i["manifest"]["name"], "description": i["manifest"]["description"], "state": i["state"],
+                 "permissions": i["manifest"]["permissions"]} for i in self.included()]
 
     def path(self, pid):
         import re
@@ -43,11 +91,13 @@ class Plugins:
         return "bwrap" if self._bwrap else "none"
 
     def view(self):
+        ours = {i["id"] for i in self.included(True) if i["state"] == "added"}
         trusted, out = read_json(self.trust_path, {}), []
         for p in P.list_plugins(self.root):
             m, t = p.get("manifest"), trusted.get(p["dir_id"]) or {}
             base = {"id": p["dir_id"], "folder": p["folder"], "error": p.get("error"), "name": p["dir_id"], "version": "", "author": "", "description": "",
-                    "actions": [], "permissions": [], "trusted": False, "changed": False, "network": False}
+                    "actions": [], "permissions": [], "trusted": False, "changed": False, "network": False,
+                    "included": p["dir_id"] in ours}
             if m:
                 same = not P.needs_trust(t.get("digest"), p["digest"])
                 base.update({k: m[k] for k in ("name", "version", "author", "description", "actions", "permissions")}, trusted=same,
@@ -55,7 +105,29 @@ class Plugins:
             out.append(base)
         return out
 
+    def install_dropped(self, files):
+        """A folder dropped on the page arrives as uploads: [[path inside the folder, uploaded file], ...]."""
+        tmp = os.path.realpath(self.app.tmp)
+        made = tempfile.mkdtemp(prefix="drop-", dir=tmp)
+        try:
+            for rel, up in files:
+                parts, up = str(rel).replace("\\", "/").split("/"), os.path.realpath(str(up))
+                if any(x in ("", ".", "..") or ":" in x for x in parts) or not up.startswith(tmp + os.sep):
+                    raise ValueError("This file could not be read.")
+                dst = os.path.join(made, *parts)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copyfile(up, dst)
+            return P.install(made, self.root)
+        finally:
+            shutil.rmtree(made, ignore_errors=True)
+
+    def check_on(self):
+        if not self.app.settings["pluginsEnabled"]:
+            raise ValueError("Plugins are switched off.")
+
     def install(self, src):
+        if isinstance(src, list):
+            return self.install_dropped(src)
         if os.path.isfile(src):
             src = os.path.dirname(src)
         return P.install(src, self.root)
@@ -70,6 +142,7 @@ class Plugins:
 
     # ------------------------------------------------------------ run
     def prepare(self, pid, action, inputs, offline):
+        self.check_on()
         path = self.path(pid)
         m = P.load_manifest(path)
         act = next((a for a in m["actions"] if a["id"] == action), None)
@@ -79,16 +152,28 @@ class Plugins:
         if P.needs_trust(t.get("digest"), P.folder_digest(path)):
             raise ValueError("Allow this plugin first.")
         values = P.validate_inputs(act, inputs or {})
-        files = []
+        def real(f):
+            f = os.path.realpath(f)
+            if not os.path.isfile(f):
+                raise ValueError("The file is not there any more.")
+            return f
         for i in act["inputs"]:
-            if i["type"] == "audio" and values.get(i["name"]):
-                f = os.path.realpath(values[i["name"]])
-                if not os.path.isfile(f):
-                    raise ValueError("The file is not there any more.")
-                values[i["name"]] = f
-                files.append(f)
+            name = i["name"]
+            if i["type"] == "audio" and values.get(name):
+                values[name] = real(values[name])
+            elif i["type"] == "files":
+                values[name] = [self.take(dict(x, path=real(x["path"]))) for x in values[name]]
+        files = P.input_paths(act, values)
         return {"id": pid, "path": path, "action": action, "values": values, "files": files, "timeout": m["timeout_s"], "title": "%s · %s" % (m["name"], act["label"]),
                 "network": "network" in m["permissions"] and bool(t.get("network")) and not offline}
+
+    def take(self, item):
+        """A file of the history comes with its text, voice and date."""
+        m = History(self.app.settings).meta(item["path"])
+        if m.get("text"):
+            date = m.get("date")
+            item.update(text=str(m["text"])[:2000], voice=str(m.get("voice") or ""), date=date.strftime("%Y-%m-%d") if hasattr(date, "strftime") else "")
+        return item
 
     def command(self, s, work, data):
         host = os.path.join(SOURCES, "cns_plugin_host.py")
@@ -114,6 +199,9 @@ class Plugins:
         return cmd + ["--chdir", work, "--"] + run
 
     def run(self, job, s):
+        self.check_on()   # a task that waited, or Retry: the switch and the trust may have changed since
+        if P.needs_trust((read_json(self.trust_path, {}).get(s["id"]) or {}).get("digest"), P.folder_digest(s["path"])):
+            raise ValueError("Allow this plugin first.")
         work, data = self.app.work_dir("plugin"), folder("plugins-data", s["id"])
         env = P.build_env(os.environ, work, data)
         env.update(OV_OFFLINE="0" if s["network"] else "1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1", TEMP=work, TMP=work)
@@ -169,6 +257,6 @@ class Plugins:
             raise J.EngineError("The plugin ran longer than %d seconds and was stopped" % s["timeout"])
         if error or result is None:
             raise J.EngineError(error or "The plugin ended with exit code %d" % p.returncode)
-        out = [{"path": f, "name": os.path.basename(f), "seconds": round(wav_seconds(f), 2) or None if f.lower().endswith((".wav", ".flac", ".mp3", ".ogg")) else None}
+        out = [{"path": f, "name": os.path.relpath(f, os.path.realpath(work)).replace(os.sep, "/"), "seconds": round(wav_seconds(f), 2) or None if f.lower().endswith((".wav", ".flac", ".mp3", ".ogg")) else None}
                for f in result["outputs"]]
         return {"outputs": out, "text": result.get("text"), "path": out[0]["path"] if out else None, "elapsed": round(time.time() - job.started, 1)}

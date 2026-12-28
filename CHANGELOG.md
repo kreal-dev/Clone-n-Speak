@@ -6,28 +6,81 @@
 - Clone'n'Speak now runs on Windows 10/11 and on Linux with the interface, voices and settings of the Mac app. One file to
   download for each system: `.dmg`, `.exe`, `.AppImage`. The app installs its engine itself on the Setup page, into its own
   folder, for an NVIDIA card or for the processor.
-- Everything the Mac app does is there: Speech with moods, style, effects, batch and Auto-improve, voice cloning, accent
-  removal, pronunciation training with a native narrator, Convert (RVC and Seed-VC), Realtime, RVC training, Voice Blender,
-  Audio Tools, music removal, stems and reverb removal, YouTube import, the local API, Bridge and plugins.
-- Voice folders move between the systems as they are, without cloning again.
+- The functions are the same on the three systems: Speech with moods, style, effects, batch and Auto-improve, voice cloning,
+  accent removal, pronunciation training with a native narrator, Convert (RVC and Seed-VC), Realtime, RVC training, Voice
+  Blender, Audio Tools, music removal, stems and reverb removal, YouTube import, the local API, Bridge and plugins.
+- Voice folders move between the systems as they are, without cloning again: *Voices → Bring voices from another computer*.
 
-**New on Windows and Linux**
+**One recording, any language**
+- A cloned voice speaks another language without the accent of its recording, by itself: the app joins the recording with native
+  speech in the same timbre, once per voice and language, and speaks from that. Clean readers for 11 languages come with the app. *Remove accent* under the voice switches it off; then
+  the voice speaks directly, with its own accent.
+- The recording is used as it is: only hum, noise and long pauses are taken out, its tone is never changed. The old recording is kept.
+- A word that squeaks in a calm sentence, as if in surprise, is noticed, and the phrase is said again.
+- Finished speech of a cloned voice is brought to the sound of a film voice: clear, bright and even, whatever the microphone of the
+  sample was. The voice itself is not touched. *Studio sound* in Settings switches it off.
+- Clicks before, between and after phrases are cut out in every engine, in batch, in the API and in `cns`.
+- A recording that stops in the middle of a word is used up to its last whole sentence: the rest of that word was heard between phrases.
+- What you trimmed off a sample stays off, also in emotions and in other languages. Moving a trim handle plays the second next to it,
+  and *Play* plays only what the handles keep.
+- The finished file carries the voice as its artist and the text as its track, in WAV, MP3, M4A, FLAC and OGG.
+- A voice folder has the name of the voice. A folder put into *voices* by hand is picked up.
+
+**Emotions**
+- Tags in the text, for both engines: `[angry]`, `[happy]`, `[sad]`, `[scared]`, `[surprised]`, `[sarcastic]`, `[tender]`, `[excited]`,
+  `[irritated]`, `[serious]`, `[tired]`, `[whisper]`, `[neutral]`, in English or Russian. A mood you recorded yourself, 3 seconds
+  or longer, is used first. Otherwise VoxCPM2 plays it, once per voice for OmniVoice; of several takes the one most like the person is kept. New moods:
+  Anger, Fear, Sarcasm and *In my own words*.
+- `[pause 1.5]` in the text.
+- A stress mark placed by hand reaches the engine; the app listens to the word and says it again when the stress is wrong.
+
+**New on all systems**
+- *Voices from a description* are heard before they are used: the app makes three people, you choose one, and that person says any
+  text. The language of the text is added to the description by itself.
+- Loudness of the file: as it is, −16 LUFS for Reels and podcasts, −23 LUFS for broadcast.
+- Keyboard shortcuts, media keys, a notification when a long job is done, takes that can be dragged into other apps.
+- Four plugins come with the app: split by pauses, ready for Reels, sort takes into folders, article from a link.
+- The local API understands OpenAI clients (`POST /v1/audio/speech`); the `cns` command speaks from the terminal.
 - *VoxCPM2*, a second speech engine: a new voice from a description, a cloned voice that follows an instruction ("whispering,
-  slowly"), an exact copy that continues the sample, 48 kHz, playback while it is still speaking.
+  slowly"), an exact copy that continues the sample, 48 kHz, playback while it is still speaking. On a Mac it runs on MLX, in
+  full size or as an 8-bit model.
 - *Subtitles* for any take with the time of every word: SRT, VTT, JSON.
-- *Training a VoxCPM2 LoRA* from your own recordings; it fits a 12 GB card and can be continued.
+- *Training a VoxCPM2 LoRA* from your own recordings; it can be stopped and continued. An adapter trained on one system speaks
+  on the others.
+- The local API takes `engine`, `mode` and `instruction`.
+- Edge TTS takes can go through the effects chain and then through a voice model or a cloned voice.
 
-**Different from the Mac**
+**macOS**
+- The window can be of any size and remembers it; the player is as wide as the page and shows the length at once.
+- Hints of icon buttons are shown again. The progress bar moves inside a phrase. Playback while speaking is as loud as the file.
+- Voice cloning and mood samples work when only VoxCPM2 is downloaded; they used to ask for OmniVoice.
+- A voice VoxCPM2 made from a description keeps that description when it is saved. *Save as voice…* sits right on the result,
+  *Speak* on the voice.
+- A finished or unfinished RVC training can be deleted; your own VoxCPM2 adapters are marked *trained here* and can be deleted
+  on the Models page. Both go to the Trash. What is being trained right now can't be deleted.
+- The sliders of the Speech page and Auto-improve have the same ranges as on Windows and Linux.
+- VoiceOver reads every button on the pages by what it does, in English and in Russian.
+- API page: a hint about `engine`, `mode` and `instruction`.
+
+**Fixed on all systems**
+- OmniVoice no longer drops words near the ends of the Speed slider: the model speaks at a pace it can hold, and the rest is a
+  time stretch that keeps the pitch.
+- With VoxCPM2 alone a long sample is cut to its best 6–14 seconds and its text belongs to that part; a new recording waits
+  beside the old sample until *Clone voice*.
+- *Continue training* of a VoxCPM2 LoRA goes on from the last step that is still on disk when a later one was deleted.
+- Subtitles: a long phrase is cut into lines of similar length, after a comma where there is one, never leaving one word alone;
+  a short line no longer runs into the next one.
+
+**Different between the systems**
 - Plugins on Windows run with the user's own rights, without a sandbox; the app says so before the first run. On Linux they
   run in bubblewrap when it is installed.
 - In Realtime the engine process holds the microphone and the output itself; for Zoom and Discord choose a virtual device such
   as VB-CABLE.
 
-**The Mac app** has the functions of 2.1; it shares the version number, the changelog and the build with the others from now on.
-
 **Repository**
 - One workflow tests and builds the three apps and publishes them together; if one fails, nothing is published.
-- README rewritten for three systems; how the engine works and the measurements moved to `docs/engine.md`.
+- README rewritten for three systems, in 13 languages, with new screenshots of all systems in the dark and the light theme; how the engine works
+  and the measurements moved to `docs/engine.md`.
 
 ## 2.1.0
 

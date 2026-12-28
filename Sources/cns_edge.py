@@ -6,6 +6,7 @@ Both commands call cns_net.require_online("edge_tts") first: nothing leaves the 
 Microsoft's service. synth writes an mp3 into work_dir and converts it with afconvert to a 24 kHz mono 16-bit WAV in
 outputs_dir. Python 3.9+; edge_tts is imported only inside the functions.
 """
+import array
 import asyncio
 import json
 import os
@@ -13,9 +14,11 @@ import re
 import subprocess
 import sys
 import time
+import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cns_net  # noqa: E402
+import cns_pause  # noqa: E402
 import cns_proto  # noqa: E402
 
 MAX_CHARS = 20000
@@ -71,29 +74,85 @@ def synth(req):
         raise EdgeError("No output folder given.")
     os.makedirs(outputs_dir, exist_ok=True)
     os.makedirs(work_dir, exist_ok=True)
+    lead, parts = cns_pause.split(text)
+    if not parts:
+        raise EdgeError("Type some text first.")
     edge_tts = _import_edge()
-    mp3 = os.path.join(work_dir, "edge.mp3")
-    cns_proto.status("Asking the Edge voice…")
-    try:
-        asyncio.run(edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, volume=volume).save(mp3))
-    except Exception as e:
-        raise EdgeError("Edge text-to-speech failed (%s). Check the network and try again." % (str(e)[:150] or type(e).__name__))
-    if not os.path.isfile(mp3) or os.path.getsize(mp3) == 0:
-        raise EdgeError("Edge returned no audio for this text and voice.")
-    cns_proto.progress(0.7)
     out = os.path.join(outputs_dir, _out_name(req.get("out_name")))
-    try:
-        r = subprocess.run([AFCONVERT, "-f", "WAVE", "-d", "LEI16@24000", "-c", "1", mp3, out], capture_output=True,
-                           text=True, timeout=SYNTH_TIMEOUT)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise EdgeError("Could not convert the audio to WAV (%s)." % e)
-    if r.returncode != 0 or not os.path.isfile(out):
-        raise EdgeError("Could not convert the audio to WAV: %s" % ((r.stderr or "").strip()[-150:] or "afconvert failed"))
-    try:
-        os.remove(mp3)
-    except OSError:
+
+    def speak(piece, mp3, wav):
+        try:
+            asyncio.run(edge_tts.Communicate(piece, voice, rate=rate, pitch=pitch, volume=volume).save(mp3))
+        except Exception as e:
+            raise EdgeError("Edge text-to-speech failed (%s). Check the network and try again." % (str(e)[:150] or type(e).__name__))
+        if not os.path.isfile(mp3) or os.path.getsize(mp3) == 0:
+            raise EdgeError("Edge returned no audio for this text and voice.")
+        try:
+            r = subprocess.run([AFCONVERT, "-f", "WAVE", "-d", "LEI16@24000", "-c", "1", mp3, wav], capture_output=True,
+                               text=True, timeout=SYNTH_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise EdgeError("Could not convert the audio to WAV (%s)." % e)
+        if r.returncode != 0 or not os.path.isfile(wav):
+            raise EdgeError("Could not convert the audio to WAV: %s" % ((r.stderr or "").strip()[-150:] or "afconvert failed"))
+        try:
+            os.remove(mp3)
+        except OSError:
+            pass
+
+    cns_proto.status("Asking the Edge voice…")
+    mp3 = os.path.join(work_dir, "edge.mp3")
+    if len(parts) == 1 and not lead and not parts[0][1]:
+        speak(parts[0][0], mp3, out)
+    else:
+        pieces = []
+        for i, (piece, pause) in enumerate(parts):
+            wav = os.path.join(work_dir, "edge-%d.wav" % i)
+            speak(piece, mp3, wav)
+            pieces.append((wav, pause))
+            cns_proto.progress(0.9 * (i + 1) / len(parts))
+        _join(out, pieces, lead)
+    try:  # the last step of every finished file: stray clicks out, soft edges
+        import cns_studio
+        cns_studio.clean_file(out)
+    except ImportError:
         pass
+    try:  # the artist and the track name: "ru-RU-SvetlanaNeural" is Svetlana
+        import cns_tags
+        cns_tags.write(out, str(req.get("text") or ""), re.sub(r"(Multilingual)?Neural$", "", voice.split("-")[-1]) + " (Edge)")
+    except ImportError:
+        pass
+    cns_proto.progress(0.9)
     return {"outputs": [out], "voice": voice}
+
+
+def _join(out, pieces, lead):
+    """The spoken pieces with the asked-for silence between them. Edge pads every answer with silence, which is cut
+    where a pause was asked for, so that the pause is as long as asked."""
+    rate, sound, before = 24000, array.array("h"), lead
+    for path, pause in pieces:
+        with wave.open(path, "rb") as f:
+            rate = f.getframerate()
+            x = array.array("h", f.readframes(f.getnframes()))
+        if sys.byteorder == "big":
+            x.byteswap()
+        step = max(1, rate // 200)
+        level = [max(map(abs, x[k:k + step]), default=0) for k in range(0, len(x), step)]
+        loud = max(100, max(level, default=0) // 100)  # 40 dB under the peak
+        voiced = [k for k, v in enumerate(level) if v > loud]
+        if voiced:
+            x = x[max(0, voiced[0] - 2) * step if before else 0: min(len(x), (voiced[-1] + 3) * step) if pause else len(x)]
+        sound.extend(array.array("h", [0]) * int(rate * before))
+        sound.extend(x)
+        before = pause or 0.0
+        os.remove(path)
+    sound.extend(array.array("h", [0]) * int(rate * before))
+    if sys.byteorder == "big":
+        sound.byteswap()
+    with wave.open(out, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(rate)
+        f.writeframes(sound.tobytes())
 
 
 def _cache_path(req):

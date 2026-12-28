@@ -1,6 +1,7 @@
 """The Windows / Linux app (desktop/) without its models: storage, tasks, subtitles, translations, access rules.
 
 Needs numpy and scipy only; no torch, no downloads, no window. Run: python -m unittest tests.test_desktop
+On a Mac only what the Mac app shares runs (the engine modules and the translations): that app is not built there.
 """
 import json
 import os
@@ -8,6 +9,7 @@ import pathlib
 import plistlib
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -15,9 +17,10 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-HOME = tempfile.mkdtemp(prefix="cns-desktop-")
+HOME = os.path.realpath(tempfile.mkdtemp(prefix="cns-desktop-"))   # the links on the way to a temporary folder are not what is tested
 os.environ["CNS_HOME"] = HOME
 os.environ.pop("AI_HOME", None)
 os.environ["HF_HUB_CACHE"] = os.path.join(HOME, "hub")
@@ -30,13 +33,17 @@ try:
 except ImportError:
     np = None
 
+import runtime  # noqa: E402
 import store  # noqa: E402
+
+APP = unittest.skipIf(sys.platform == "darwin", "the Windows and Linux app")
 
 
 def tearDownModule():
     shutil.rmtree(HOME, ignore_errors=True)
 
 
+@APP
 class Storage(unittest.TestCase):
     def test_settings_keep_types_and_ignore_unknown_keys(self):
         s = store.Settings()
@@ -107,7 +114,7 @@ class Translations(unittest.TestCase):
 @unittest.skipIf(np is None, "needs numpy and scipy")
 class Engine(unittest.TestCase):
     def setUp(self):
-        import subtitles
+        import cns_subtitles as subtitles
         import types
         self.sub = subtitles
         subtitles.bind(types.SimpleNamespace(_norm_for_compare=lambda s: " ".join(re.sub(r"[^\w\s]", " ", s.lower()).split())))
@@ -130,12 +137,44 @@ class Engine(unittest.TestCase):
         self.assertEqual(self.sub.clock(3661.5), "01:01:01,500")
 
     def test_vox_instruction(self):
-        import vox_engine
+        import cns_vox as vox_engine
         self.assertEqual(vox_engine.instruction("warm (very) voice", "sad"), "warm very voice, " + vox_engine.MOODS["sad"])
         self.assertEqual(vox_engine.instruction("", None), "")
         self.assertEqual(set(vox_engine.MOODS), set(store.MOODS) - {"neutral"})
         self.assertEqual(len(vox_engine.LANGUAGES), 30)
         self.assertNotIn("uk", vox_engine.LANGUAGES)
+
+    def test_dataset_check_takes_every_file_and_retries_through_a_wav_copy(self):
+        import cns_core as core
+        import cns_dataset
+        path = os.path.join(HOME, "set.wav")
+        core.write_audio(path, (0.3 * np.sin(2 * np.pi * 220 * np.arange(core.SR) / core.SR)).astype(np.float32), core.SR)
+        self.assertEqual(len(cns_dataset.check([path] * 205)["files"]), 205)   # the page takes up to 2000
+
+        def read(f):   # the Mac's reader without ffmpeg
+            if f.endswith(".m4a"):
+                raise RuntimeError("no ffmpeg")
+            return f
+        real = cns_dataset._wav_copy
+        self.addCleanup(setattr, cns_dataset, "_wav_copy", real)
+        cns_dataset._wav_copy = lambda p: shutil.copy(path, path + ".copy.wav")
+        self.assertEqual(cns_dataset._read(read, "x.m4a"), path + ".copy.wav")
+        self.assertFalse(os.path.exists(path + ".copy.wav"))
+        cns_dataset._wav_copy = lambda p: None   # no afconvert: the first error is the answer
+        with self.assertRaisesRegex(RuntimeError, "no ffmpeg"):
+            cns_dataset._read(read, "x.m4a")
+        with self.assertRaisesRegex(core.AudioInputError, "empty"):   # not a decoding problem: no second try
+            open(os.path.join(HOME, "empty.m4a"), "wb").close()
+            cns_dataset._wav_copy = lambda p: self.fail("converted")
+            cns_dataset._read(lambda f: core.read_audio(f), os.path.join(HOME, "empty.m4a"))
+
+    def test_engine_check_imports_modules_that_exist(self):
+        """The release waits for desktop/tools/engine_check.py, which installs gigabytes first: a moved module is found here."""
+        code = (ROOT / "desktop" / "tools" / "engine_check.py").read_text(encoding="utf-8")
+        names = re.search(r"^import (vox_engine, .*)$", code, re.M).group(1).split(", ") + ["realtime"]
+        self.assertGreater(len(names), 5)
+        for n in names:
+            self.assertTrue(any((ROOT / d / (n + ".py")).is_file() for d in ("desktop/engine", "Sources")), n)
 
     def test_model_folders_are_told_apart(self):
         import models
@@ -154,6 +193,7 @@ class Engine(unittest.TestCase):
         self.assertFalse(models.usable(os.path.join(HOME, "m", "omnivoice")))  # no tokenizer yet: still downloading
 
 
+@APP
 class Tasks(unittest.TestCase):
     def setUp(self):
         import jobs
@@ -188,6 +228,7 @@ class Tasks(unittest.TestCase):
         self.assertNotIn(a.id, self.jobs.items)
 
 
+@APP
 @unittest.skipIf(np is None, "needs numpy and scipy")
 class Server(unittest.TestCase):
     @classmethod
@@ -262,6 +303,141 @@ class Server(unittest.TestCase):
 
 
 @unittest.skipIf(np is None, "needs numpy and scipy")
+class OwnLanguageOrNarrator(unittest.TestCase):
+    """V8b: samples ru/en/de x texts ru/en/de, both engines: the own language goes straight, another one through a
+    narrator. No model is loaded: only the request is built. Runs on a Mac too."""
+
+    @classmethod
+    def setUpClass(cls):
+        from actions import Actions
+        cls.app = Actions(lambda kind, data: None)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.app.shutdown()
+
+    def voice(self, language):
+        v = self.app.voices
+        vid = v.create("Voice " + language)
+        vid = vid["id"] if isinstance(vid, dict) else vid
+        open(v.path(vid, "reference.wav"), "wb").close()
+        v.edit(vid, refText="words", language=language, seconds=5.0)
+        return vid
+
+    def test_nine_of_nine_for_both_engines(self):
+        import cns_accent
+        import pro
+        voices = {lang: self.voice(lang) for lang in ("ru", "en", "de")}
+        a = self.app
+        with mock.patch.object(pro, "state", lambda root, cid: "ready"), mock.patch.object(a, "spec", lambda engine: {}), \
+                mock.patch.object(a.models, "path", lambda kind: None):
+            for engine in ("omnivoice", "voxcpm2"):
+                got = {(s, t): bool(cns_accent.wanted(a.synth_request("Text.", vid, t, engine), t))
+                       for s, vid in voices.items() for t in voices}
+                self.assertEqual(got, {(s, t): s != t for s in voices for t in voices}, engine)
+
+    def test_without_seedvc_no_request_goes_to_a_narrator(self):
+        import pro
+        vid, a = self.voice("ru"), self.app
+        with mock.patch.object(pro, "state", lambda root, cid: "missing"), mock.patch.object(a, "spec", lambda engine: {}), \
+                mock.patch.object(a.models, "path", lambda kind: None):
+            self.assertNotIn("native", a.synth_request("Text.", vid, "en", "omnivoice"))
+
+    def test_a_new_users_engine_brings_seedvc_unless_unticked(self):
+        import pro
+        a, asked, work = self.app, [], []
+        with mock.patch.object(a.jobs, "submit", lambda kind, title, run, **kw: work.append(run) or mock.Mock(id="1")), \
+                mock.patch.object(a.runtime, "install", lambda job, cpu: {}), mock.patch.object(a, "op_engines_install", asked.append), \
+                mock.patch.object(pro, "state", lambda root, cid: "missing"):
+            def run(voices=(), wanted=True):
+                asked.clear()
+                with mock.patch.object(a.voices, "all", lambda: list(voices)), mock.patch.object(a.history, "all", lambda *x: []), mock.patch.dict(a.settings.data, {"setupAccent": wanted, "offline": False}):
+                    a.op_runtime_install()
+                    work.pop()(None)
+                return asked
+            self.assertEqual(run(), ["seedvc"])
+            self.assertEqual(run(wanted=False), [])
+            self.assertEqual(run(voices=["a voice"]), [])   # set up already: an engine update downloads nothing extra
+
+    def test_the_line_under_the_voice(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        js = (ROOT / "desktop" / "ui" / "pages" / "synth.js").read_text(encoding="utf-8")
+        start = js.index("const NARRATED")
+        code = js[start:js.index("const engine = ()", start)].replace("export function", "function") + """
+const v = l => ({ language: l, accented: false, training: {} }), ask = (s, t, o) => voiceLine(v(s), t, { engine: 'omnivoice', adapt: true, installed: true, ...o });
+console.log(JSON.stringify([ask('ru', 'ru'), ask('ru', 'en'), ask('ru', 'en', { installed: false }), ask('ru', 'en', { adapt: false }),
+  ask('ru', 'ja', { engine: 'voxcpm2', installed: false }), ask('ru', 'ja', { installed: false }), ask('ru', ''), ask('ru', 'en', { direct: true })]));"""
+        out = subprocess.run([node, "-e", code], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(out), ["recorded", "inVoice", "download", "off", "inVoice", "download", "recorded", "keeps"])
+
+
+@unittest.skipIf(np is None, "needs numpy and scipy")
+class Included(unittest.TestCase):
+    """The plugins that come with the app, through the desktop runner: on any system, a Mac too."""
+
+    @classmethod
+    def setUpClass(cls):
+        from actions import Actions
+        cls.app = Actions(lambda kind, data: None)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.app.shutdown()
+
+    def test_included_plugins_run_here(self):
+        """The same plugin folders, through the app's own runner; here without bubblewrap."""
+        import jobs
+        import plugins
+        a = self.app
+        a.settings.update({"pluginsEnabled": False})
+        takes = []
+        for text in ("First take of the day", "Second take"):
+            path = a.history.new_path(text)
+            tone = (0.3 * np.sin(2 * np.pi * 220 * np.arange(24000 * 3) / 24000)).astype("float32")
+            tone[24000:48000] = 0
+            import cns_core
+            cns_core.write_audio(path, tone, 24000)
+            a.history.record(path, {"text": text, "voice": "Test voice"})
+            takes.append(path)
+        runs = {"split-pauses": {"audio": takes[0]}, "reels-sound": {"audio": takes[0]}, "sort-takes": {"takes": takes},
+                "article-link": {"url": "http://127.0.0.1:1/"}}
+        with mock.patch.object(plugins.Plugins, "sandbox", lambda self: "none"), mock.patch.object(runtime, "python", lambda: sys.executable), mock.patch.object(a.runtime, "ready", lambda: True):
+            for pid, inputs in runs.items():
+                self.addCleanup(shutil.rmtree, os.path.join(HOME, "plugins", pid), True)
+                a.op_plugins_add(pid, True)
+                self.assertTrue(a.settings["pluginsEnabled"])
+                view = next(p for p in a.op_plugins_list() if p["id"] == pid)
+                self.assertEqual((view["included"], view["trusted"], view["network"]), (True, True, pid == "article-link"))
+                action = view["actions"][0]["id"]
+                job = a.jobs.get(a.op_plugins_run(pid, action, inputs))
+                end = time.time() + 60
+                while job.state in jobs.ACTIVE and time.time() < end:
+                    time.sleep(0.1)
+                if pid == "article-link":   # a local address: refused by the plugin itself
+                    self.assertEqual(job.state, "failed")
+                    self.assertIn("local network", job.error)
+                    continue
+                self.assertEqual(job.state, "done", job.error)
+                names = [o["name"] for o in job.result["outputs"]]
+                self.assertTrue(names, pid)
+                if pid == "sort-takes":
+                    self.assertEqual(names, ["Test voice/First take of the day.wav", "Test voice/Second take.wav"])
+                    out = tempfile.mkdtemp(dir=HOME)
+                    a.op_plugins_save_all([[o["path"], o["name"]] for o in job.result["outputs"]], out)
+                    self.assertTrue(os.path.isfile(os.path.join(out, "Test voice", "Second take.wav")))
+                    with self.assertRaises(ValueError):
+                        a.op_plugins_save_all([[job.result["outputs"][0]["path"], "../x.wav"]], out)
+            self.assertEqual([i["state"] for i in a.op_plugins_included()], ["added"] * 4)
+        import studio
+        with mock.patch.object(studio, "trash", lambda path: shutil.rmtree(path, ignore_errors=True)):   # no send2trash here
+            a.op_plugins_delete("split-pauses")
+        self.assertEqual(a.op_plugins_included()[0]["state"], "absent")
+
+
+@APP
+@unittest.skipIf(np is None, "needs numpy and scipy")
 class Workbench(unittest.TestCase):
     """Engines, RVC models, plugins and the bridge: the rules around them, without the engines."""
 
@@ -309,6 +485,7 @@ class Workbench(unittest.TestCase):
 
     def test_plugin_needs_trust_again_after_a_change(self):
         a = self.app
+        a.settings.update({"pluginsEnabled": True})
         pid = a.op_plugins_install(a.op_plugins_example())
         wav = os.path.join(HOME, "p.wav")
         open(wav, "wb").close()
@@ -372,6 +549,522 @@ class Workbench(unittest.TestCase):
         missing = sorted(o for o in ops if not hasattr(self.app, "op_" + o.replace(".", "_")))
         self.assertEqual(missing, [])
         self.assertGreater(len(ops), 60)
+
+
+@APP
+class Access(unittest.TestCase):
+    """The Hugging Face token, and the recordings the page removes from a dataset."""
+
+    def test_token_never_leaves(self):
+        from actions import Actions
+        sent = []
+        app = Actions(lambda kind, data: sent.append(data))
+        try:
+            got = app.op_settings_set({"hfToken": " hf_secret123 "})
+            self.assertTrue(got["hfTokenSet"])
+            self.assertNotIn("hf_secret123", json.dumps([got, app.op_state(), sent], default=str))
+            self.assertEqual(store.Settings().token, "hf_secret123")   # saved for the next start
+            self.assertFalse(app.op_settings_set({"hfToken": ""})["hfTokenSet"])
+            self.assertNotIn("hf_secret123", pathlib.Path(app.settings.path).read_text(encoding="utf-8"))
+        finally:
+            app.shutdown()
+
+    def test_token_is_not_redirected_to_another_host(self):
+        import http.server
+        import models
+        seen = {}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen[self.path] = self.headers.get("Authorization")
+                if self.path.startswith("/go"):
+                    self.send_response(302)
+                    self.send_header("Location", "/same" if self.path == "/go-same" else other + "/other")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"[]")
+
+            def log_message(self, *a):
+                pass
+        servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), H) for _ in range(2)]
+        for s in servers:
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+        here, other = ("http://127.0.0.1:%d" % s.server_port for s in servers)
+        try:
+            models.fetch_json(here + "/go-same", "hf_x")
+            models.fetch_json(here + "/go-away", "hf_x")
+            self.assertEqual((seen["/same"], seen["/go-away"], seen["/other"]), ("Bearer hf_x", "Bearer hf_x", None))
+        finally:
+            for s in servers:
+                s.shutdown()
+                s.server_close()
+
+    def test_catalog_takes_only_usable_models(self):
+        import models
+        files = lambda *n: [{"rfilename": x} for x in n]
+        got = models.parse_catalog([
+            {"id": "a/lora", "siblings": files("adapter_config.json", "adapter_model.safetensors"), "tags": ["en"], "downloads": 9},
+            {"id": "b/full", "siblings": files("config.json", "model.safetensors", "tokenizer.json"), "tags": ["uk"], "gated": "auto"},
+            {"id": "c/model-mlx", "siblings": files("config.json", "model.safetensors", "tokenizer.json")},
+            {"id": "d/readme", "siblings": files("README.md")}])
+        self.assertEqual([(c["id"], c["kind"], c["gated"]) for c in got], [("b/full", "omnivoice", True), ("a/lora", "lora", False)])
+
+    @unittest.skipIf(np is None, "numpy and scipy are needed")
+    def test_folder_recordings_keep_their_own_paths(self):
+        import cns_core
+        from actions import Actions
+        src, out = tempfile.mkdtemp(dir=HOME), tempfile.mkdtemp(dir=HOME)
+        os.makedirs(os.path.join(src, "sub"))
+        for p in ("take.wav", os.path.join("sub", "take.wav")):
+            cns_core.write_audio(os.path.join(src, p), np.zeros(1600, dtype="float32"), 16000)
+        files = Actions._recordings([src])
+        self.assertEqual(len(files), 2)
+
+        class Job:
+            check = staticmethod(lambda: None)
+        sources = Actions._dataset(None, Job, files, out)
+        self.assertEqual(sorted(sources.values()), sorted(files))   # two takes of one name stay two
+        self.assertEqual(sorted(sources), sorted(os.listdir(out)))
+
+
+@APP
+@unittest.skipIf(np is None, "needs numpy and scipy")
+class SystemPages(unittest.TestCase):
+    """Data & Privacy never leaves the app's folders, plugins that are off run nothing, the log is rotated."""
+
+    @classmethod
+    def setUpClass(cls):
+        import actions
+        cls.actions, cls.app = actions, actions.Actions(lambda kind, data: None)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.app.shutdown()
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="cns-bin-", dir=HOME)
+        self.gone = []
+
+        def fake(path):   # the tests never fill the real Recycle Bin
+            if os.path.lexists(path):
+                self.gone.append(os.path.abspath(path))
+                shutil.move(path, os.path.join(self.tmp, str(len(self.gone))))
+        real, self.actions.trash = self.actions.trash, fake
+        self.addCleanup(setattr, self.actions, "trash", real)
+
+    def touch(self, *parts):
+        p = os.path.join(*parts)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write("x")
+        return p
+
+    def junction(self, target, link):
+        import pro
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        pro.link(target, link)
+
+    def test_only_the_apps_own_audio_is_deleted(self):
+        a, out = self.app, os.path.join(self.tmp, "music")
+        a.settings.update({"outputsDir": out})
+        self.addCleanup(a.settings.update, {"outputsDir": ""})
+        take = os.path.join(store.outputs(a.settings), "2026-01-02 03.04.05 hi")
+        for e in (".wav", ".srt", ".words.json"):
+            self.touch(take + e)
+        a.history.record(take + ".wav", {"text": "hi"})
+        foreign = [self.touch(out, "song.wav"), self.touch(out, "2026-01-02 03.04.05 mine.wav"), self.touch(out, "Batch", "album", "a.wav"),
+             self.touch(out, "Converted", "notes.txt"), self.touch(self.tmp, "elsewhere", "keep.wav")]
+        self.junction(os.path.join(self.tmp, "elsewhere"), os.path.join(out, "Separated"))
+        self.touch(out, "Batch", "2026-01-02 03.04.05", "1.wav")
+        a.op_privacy_delete("outputs")
+        self.assertTrue(all(os.path.isfile(p) for p in foreign))
+        self.assertFalse(any(os.path.exists(take + e) for e in (".wav", ".srt", ".words.json", ".plist")))
+        self.assertFalse(os.path.exists(os.path.join(out, "Batch", "2026-01-02 03.04.05")))
+
+    def test_delete_all_keeps_links_targets_recordings_and_foreign_files(self):
+        a = self.app
+        kept = self.touch(self.tmp, "outside", "keep.txt")
+        self.junction(os.path.dirname(kept), os.path.join(HOME, "engines", "applio", "logs"))
+        mine = self.touch(HOME, "my-own.txt")
+        self.touch(HOME, "logs", "x.log")
+        left = a.sweep(self.actions.APP_DATA)
+        self.assertEqual(left, [])
+        self.assertTrue(os.path.isfile(kept) and os.path.isfile(mine))
+        self.assertFalse(os.path.exists(os.path.join(HOME, "engines")))
+        self.assertTrue(all(p.startswith(HOME + os.sep) for p in self.gone))
+        os.makedirs(os.path.join(HOME, "logs"), exist_ok=True)
+
+    def ended(self, j, seconds=30):
+        """Waits for a task, but not for ever: a test that hung held the build machines for six hours."""
+        end = time.time() + seconds
+        while j.state in ("queued", "running"):
+            self.assertLess(time.time(), end, "the task never ended")
+            time.sleep(0.02)
+
+    def test_a_missing_voices_folder_or_a_failing_listener_does_not_stop_the_tasks(self):
+        a = self.app
+        shutil.rmtree(a.voices.root, ignore_errors=True)
+        self.ended(a.jobs.submit("tools", "first", lambda job: {}, lane="alive"))
+        self.assertFalse(a.voices.tidy())   # what every finished task calls
+        self.assertTrue(os.path.isdir(a.voices.root))
+
+        def broken(job):
+            raise RuntimeError("listener")
+        a.jobs.listeners.append(broken)
+        try:
+            for title in ("second", "third"):
+                j = a.jobs.submit("tools", title, lambda job: {}, lane="alive")
+                self.ended(j)
+                self.assertEqual(j.state, "done")
+        finally:
+            a.jobs.listeners.remove(broken)
+
+    def test_delete_refuses_while_a_task_runs(self):
+        a, go = self.app, threading.Event()
+        j = a.jobs.submit("tools", "wait", lambda job: go.wait(20) and {}, lane="test")
+        try:
+            for op in (lambda: a.op_privacy_delete("logs"), a.op_privacy_wipe):
+                with self.assertRaisesRegex(ValueError, "may be using"):
+                    op()
+        finally:
+            go.set()
+            self.ended(j)
+
+    def test_one_voice_training_at_a_time(self):
+        a, go = self.app, threading.Event()
+        j = a.jobs.submit("train", "my-voice", lambda job: go.wait(20) and {}, lane="test")
+        try:
+            for op in (lambda: a.op_train_start("my-voice", resume=True), lambda: a.op_train_delete("my-voice")):
+                with self.assertRaisesRegex(ValueError, "being trained"):
+                    op()
+        finally:
+            go.set()
+            self.ended(j)
+
+    def test_plugins_off_run_nothing(self):
+        a = self.app
+        a.settings.update({"pluginsEnabled": True})
+        pid = "gain" if os.path.isdir(os.path.join(HOME, "plugins", "gain")) else a.op_plugins_install(a.op_plugins_example())
+        a.op_plugins_trust(pid, True, False)
+        self.addCleanup(shutil.rmtree, os.path.join(HOME, "plugins", pid), True)
+        self.addCleanup(a.plugins.trust, pid, False, False)
+        wav = self.touch(self.tmp, "p.wav")
+        start = a.plugins.prepare(pid, "gain", {"audio": wav}, False)
+        a.settings.update({"pluginsEnabled": False})
+        with self.assertRaisesRegex(ValueError, "switched off"):
+            a.plugins.prepare(pid, "gain", {"audio": wav}, False)
+        with self.assertRaisesRegex(ValueError, "switched off"):
+            a.plugins.run(None, start)   # one that waited, or Retry
+
+    def test_log_is_rotated_with_one_old_copy(self):
+        a = self.app
+        for _ in range(3 * self.actions.LOG_LIMIT // 1000):
+            a.log("y" * 1000)
+        d = os.path.dirname(a.log_path)
+        self.assertEqual(sorted(f for f in os.listdir(d) if f.startswith("app.log")), ["app.log", "app.log.1"])
+        self.assertLess(os.path.getsize(a.log_path), self.actions.LOG_LIMIT + 2000)
+
+    def test_task_parameters_have_no_secrets(self):
+        import jobs
+        self.assertEqual(jobs.parameters({"text": "a" * 400, "apiKey": "s", "consent": True, "voice": None, "p": {"token": "t", "n": 1}}),
+                         {"text": {"chars": 400}, "p": {"n": 1}})
+
+
+@APP
+class Speech(unittest.TestCase):
+    """The Speech page's backend: older takes, dry files, presets that travel to and from a Mac, the Edge voice change."""
+    @classmethod
+    def setUpClass(cls):
+        import actions
+        cls.a = actions.Actions(lambda *x: None)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.a.shutdown()
+
+    def test_history_pages_and_the_dry_file(self):
+        self.addCleanup(self.a.settings.update, {"outputsDir": self.a.settings["outputsDir"]})
+        self.a.settings.update({"outputsDir": tempfile.mkdtemp(dir=HOME)})   # other tests leave takes of their own
+        h, root = self.a.history, store.outputs(self.a.settings)
+        for i in range(45):
+            path = os.path.join(root, "page %02d.wav" % i)
+            open(path, "wb").close()
+            h.record(path, {"text": str(i), "seconds": 1.0})
+        open(os.path.join(root, "page 00.dry.wav"), "wb").close()
+        every = h.all(1000)
+        self.assertEqual(len(h.all()), 40)
+        self.assertEqual(self.a.op_history_list(40, 3), every[40:43])
+        self.assertEqual([g["text"] for g in every if g["dry"]], ["0"])
+
+    def test_preset_keeps_format_and_can_be_renamed(self):
+        a = self.a
+        a.op_presets_save("Old", {"style": {"pitch": 1.0}, "chain": [], "format": {"id": "mp3", "quality": 128}, "formant": 1.0})
+        a.op_presets_rename("Old", "New")
+        p = [x for x in a.op_presets_list() if x["name"] in ("Old", "New")]
+        self.assertEqual([(x["name"], x["format"]) for x in p], [("New", {"id": "mp3", "quality": 128})])
+        a.op_presets_save("Other", {"style": {}, "chain": []})
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            a.op_presets_rename("Other", "New")
+        import actions
+        real, actions.trash = actions.trash, os.remove   # not the real Recycle Bin, and no send2trash on a Mac
+        self.addCleanup(setattr, actions, "trash", real)
+        a.op_presets_delete("New")
+        a.op_presets_delete("Other")
+        self.assertEqual([x["name"] for x in a.op_presets_list() if x["name"] in ("New", "Other")], [])
+
+    def test_edge_voice_change_needs_a_target(self):
+        a = self.a
+        self.assertIsNone(a._edge_then())
+        a.settings.update({"edgeThen": True, "edgeThenKind": "rvc"})
+        try:
+            with self.assertRaisesRegex(ValueError, "Pick a voice to change to"):
+                a._edge_then()
+        finally:
+            a.settings.update({"edgeThen": False})
+
+    def test_edge_take_changes_voice_in_the_same_task(self):
+        import wave
+        a, made, calls = self.a, {}, []
+
+        def sound(path):
+            with wave.open(path, "wb") as w:
+                w.setparams((1, 2, 8000, 0, "NONE", ""))
+                w.writeframes(bytes(1600))
+            return path
+
+        def script(job, args, req):
+            calls.append((req["rate"], req["pitch"], req["volume"]))
+            return {"outputs": [sound(os.path.join(a.tmp, "edge.wav"))]}
+
+        def convert(job, engine, paths, model, voice, params, out_dir):
+            if calls[-1][2] == "-7%":
+                raise RuntimeError("broken model")
+            return [{"path": sound(os.path.join(out_dir, "c.wav"))}], []
+        job = type("J", (), {"say": lambda *x: None, "check": lambda *x: None, "log": lambda *x: None})()
+        fakes = {"_online": lambda: None, "_edge_then": lambda: ("rvc", "Bob", "folder", None, {}), "script": script, "convert": convert}
+        a.settings.update({"edgeVoice": "en-US-AriaNeural", "edgeRate": 20, "edgePitch": -5, "edgeVolume": 10})
+        submit = a.jobs.submit
+        a.jobs.submit = lambda kind, title, run, **kw: made.update(run=run, lane=kw["lane"]) or type("R", (), {"id": "x"})
+        vars(a).update(fakes)
+        try:
+            a._edge("Hello there")
+            out = made["run"](job)
+            a.settings.update({"edgeVolume": -7})
+            a._edge("Hello again")
+            kept = made["run"](job)
+        finally:
+            a.jobs.submit = submit
+            for k in fakes:
+                delattr(a, k)
+        self.assertEqual((calls[0], made["lane"]), (("+20%", "-5Hz", "+10%"), "engine"))
+        self.assertTrue(os.path.isfile(out["dry"]))
+        self.assertEqual(a.history.meta(out["path"])["voice"], "Edge → RVC · Bob")
+        self.assertIn("not changed", kept["notice"])
+        self.assertEqual(a.history.meta(kept["path"])["voice"], "en-US-AriaNeural")
+
+
+@unittest.skipIf(np is None, "needs numpy and scipy")
+class LongSampleWithoutOmniVoice(unittest.TestCase):
+    """VoxCPM2 alone: a long recording is cut by the engine's own vox_sample, run here with a stand-in Whisper."""
+    @classmethod
+    def setUpClass(cls):
+        import actions
+        cls.a = actions.Actions(lambda *x: None)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.a.shutdown()
+
+    def voice(self, seconds):
+        """A new voice with a recording of `seconds` as its sample, and the engine standing in for this test."""
+        import wave
+        import cns_vox
+        import worker
+        a = self.a
+        vid = a.voices.create("Long")
+        self.addCleanup(shutil.rmtree, a.voices.path(vid), True)
+        self.last = vid
+        ref = a.voices.path(vid, "reference.wav")
+        t = np.arange(16000 * 4) / 16000.0
+        phrase = np.concatenate([0.2 * np.sin(2 * np.pi * 180 * t), np.zeros(8000)])   # 4 s of sound, a pause
+        pcm = (np.resize(phrase, 16000 * seconds) * 32767).astype("<i2").tobytes()
+        with wave.open(ref, "wb") as w:
+            w.setparams((1, 2, 16000, 0, "NONE", ""))
+            w.writeframes(pcm)
+        with open(ref, "rb") as f:
+            before = f.read()
+
+        def load(path, sr=16000):
+            with wave.open(path, "rb") as w:
+                return np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32) / 32768
+
+        def engine(job, req):
+            self.assertEqual(req["cmd"], "vox_sample")
+            fake = {"load_mono": load, "SR": 16000, "status": lambda *x: None,
+                    "cmd_transcribe": lambda r: {"text": "what is left", "language": "en"}}
+            with mock.patch.multiple(worker, **fake):
+                return cns_vox.cmd_vox_sample(req)
+        a.ask = engine
+        self.addCleanup(delattr, a, "ask")
+        return vid, before
+
+    def clone(self, seconds, text, asr):
+        vid, before = self.voice(seconds)
+        job = type("J", (), {"say": lambda *x: None})()
+        return vid, before, lambda: self.a.clone(job, vid, text, "en", False, asr, None)
+
+    def mood(self, seconds, text, asr):
+        """Adds the voice's own recording as its sad mood; returns the voice and the mood's files."""
+        a = self.a
+        vid, before = self.voice(seconds)
+        job = type("J", (), {"id": "x"})()
+        paths = {"asr": asr, "omnivoice": None}
+        with mock.patch.object(a.models, "path", paths.get), \
+                mock.patch.object(a.jobs, "submit", lambda kind, title, run, **kw: run(job) and None or job):
+            a.op_moods_set(vid, "sad", a.voices.path(vid, "reference.wav"), text)
+        return vid
+
+    def test_a_long_mood_sample_is_cut_too(self):
+        vid = self.mood(180, "The text of the whole recording.", "whisper")
+        sad = self.a.voices.meta(vid)["moods"]["sad"]
+        self.assertTrue(6 <= sad["seconds"] <= 14.5, sad["seconds"])
+        self.assertEqual(sad["refText"], "what is left")
+        self.assertEqual(sorted(os.listdir(self.a.voices.path(vid, "moods"))), ["sad.orig.wav", "sad.studio.json", "sad.wav"])  # the recording is kept
+
+    def test_without_whisper_a_long_mood_sample_is_refused_and_nothing_is_written(self):
+        with self.assertRaisesRegex(ValueError, "Download Whisper"):
+            self.mood(180, "The text of the whole recording.", None)
+        self.assertFalse(os.path.exists(self.a.voices.path(self.last, "moods", "sad.wav")))
+
+    def test_the_best_seconds_become_the_sample_and_the_recording_is_kept(self):
+        vid, before, run = self.clone(180, "The text of the whole recording.", "whisper")
+        run()
+        v = self.a.voices.view(vid)
+        self.assertTrue(6 <= v["seconds"] <= 14.5, v["seconds"])
+        self.assertEqual(v["refText"], "what is left")
+        with open(self.a.voices.path(vid, "reference.orig.wav"), "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_without_whisper_a_long_recording_is_refused_and_left_alone(self):
+        vid, before, run = self.clone(180, "The text of the whole recording.", None)
+        with self.assertRaisesRegex(ValueError, "Download Whisper"):
+            run()
+        with open(self.a.voices.path(vid, "reference.wav"), "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(sorted(x for x in os.listdir(self.a.voices.path(vid)) if x.endswith(".wav")), ["reference.wav"])
+
+    def test_without_whisper_a_short_recording_keeps_its_typed_text(self):
+        vid, _, run = self.clone(8, "Typed text.", None)
+        run()
+        self.assertEqual(self.a.voices.view(vid)["refText"], "Typed text.")
+
+
+@APP
+class TrainingRounds(unittest.TestCase):
+    """The rounds of a pronunciation training: listed, one taken into use, the original again."""
+
+    def test_use_a_round_and_go_back(self):
+        import actions
+        with tempfile.TemporaryDirectory() as d:
+            class App:
+                voices = type("V", (), {"path": lambda self, vid, *p: os.path.join(d, *p)})()
+                _training_base = actions.Actions._training_base
+
+                def _voices_changed(self):
+                    pass
+            for n in ("adapted-en.r1.npz", "adapted-en.r1.wav", "reference.wav"):
+                open(os.path.join(d, n), "wb").write(b"x")
+            with open(os.path.join(d, "adapted-en.json"), "w") as f:
+                json.dump({"history": [{"round": 0, "pronunciation": 0.5, "likeness": 0.7}, {"round": 1, "pronunciation": 0.8, "likeness": 0.6}]}, f)
+            actions.Actions.op_voices_train_use(App(), "v", "en", 1)
+            got = actions.Actions.op_voices_rounds(App(), "v", "en")
+            self.assertEqual((got["kept"], len(got["rows"])), (1, 2))
+            self.assertTrue(os.path.isfile(os.path.join(d, "adapted-en.npz")))
+            actions.Actions.op_voices_train_use(App(), "v", "en", 0)
+            self.assertEqual(actions.Actions.op_voices_rounds(App(), "v", "en")["kept"], 0)
+            self.assertFalse(os.path.exists(os.path.join(d, "adapted-en.npz")))
+
+
+@APP
+class BuiltInSpeakers(unittest.TestCase):
+    def test_only_sure_speakers_block_monitoring(self):
+        import realtime
+        self.assertEqual(realtime.speakers("Speakers (Realtek(R) Audio)", True), "builtin")
+        self.assertEqual(realtime.speakers("Speakers (Realtek(R) Audio)", False), "maybe")
+        self.assertIsNone(realtime.speakers("Speakers (USB Audio Device)", True))
+        self.assertIsNone(realtime.speakers("Headphones (Realtek(R) Audio)", True))
+
+
+class MoodRecordingOverSliders(unittest.TestCase):
+    """V12: the API must not lay a mood's sliders over the voice's own recording of that mood."""
+
+    def style_for(self, recorded, mood="cheerful"):
+        import localapi
+        asked = []
+
+        class Voices:
+            def mood_spec(self, voice, m, language, adapt):
+                return {"audio": "cheerful.wav"} if recorded else None
+
+        class App:
+            settings = {"engine": "omnivoice", "adaptAccent": True}
+            voices = Voices()
+
+            def synth_request(self, text, voice, language, engine, over):
+                return {"params": {"style": over["style"]}, "voice": {"audio": "reference.wav"}}
+
+            def ask(self, job, req):
+                asked.append(req)
+                return {"seconds": 1}
+
+        class Jobs:
+            def submit(self, kind, title, run, **k):
+                run(None)
+                return type("J", (), {"id": "j1"})()
+
+        api = localapi.LocalApi.__new__(localapi.LocalApi)
+        api.app, api.proc, api.remote, api.outputs = App(), None, {}, HOME
+        api.app.jobs = Jobs()
+        api._submit("synthesize", {"text": "hi", "voice": "v1", "mood": mood}, "api")
+        return asked[0]["params"]["style"]
+
+    def test_a_recorded_mood_is_neutral_and_an_unrecorded_one_keeps_the_sliders(self):
+        neutral = {"intonation": 0.0, "energy": 0.0, "pitch": 0.0, "tone": 0.0, "pauses": 1.0, "volume": 0}
+        self.assertEqual(self.style_for(True), neutral)
+        self.assertEqual(self.style_for(False), {"intonation": 0.6, "energy": 0.5, "pitch": 1.0, "tone": 0.3, "pauses": 0.9, "volume": 0})
+
+
+class OpenAIModelNames(unittest.TestCase):
+    """/v1/audio/speech with "tts-1": the app's own engine speaks (runs on every system, no engine needed)."""
+
+    def engine_for(self, selected, **request):
+        import localapi
+        seen = []
+
+        class App:
+            settings = {"engine": selected}
+
+            def synth_request(self, text, voice, language, engine, over):
+                seen.append(engine)
+                return {"params": {}}
+
+        class Jobs:
+            def submit(self, *a, **k):
+                return type("J", (), {"id": "j1"})()
+
+        api = localapi.LocalApi.__new__(localapi.LocalApi)
+        api.app, api.proc, api.remote, api.outputs = App(), None, {}, HOME
+        api.app.jobs = Jobs()
+        api._submit("synthesize", dict({"text": "hi"}, **request), "api")
+        return seen[0]
+
+    def test_the_selected_engine_and_never_the_online_one(self):
+        self.assertEqual(self.engine_for("voxcpm2", appEngine=True), "voxcpm2")
+        self.assertEqual(self.engine_for("edge", appEngine=True), "omnivoice")
+        self.assertEqual(self.engine_for("voxcpm2", appEngine=True, engine="omnivoice"), "omnivoice")
+        self.assertEqual(self.engine_for("voxcpm2"), "omnivoice")          # /v1/synthesize as before
 
 
 if __name__ == "__main__":

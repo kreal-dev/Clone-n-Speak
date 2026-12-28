@@ -1,3 +1,4 @@
+#import "OVVox.h"
 #import "OVBatchSheet.h"
 #import "OVBatch.h"
 #import "OVBatchEnv.h"
@@ -74,19 +75,21 @@ static OVBatchSheet *shown;  // the sheet keeps its controller alive
 
     // 2. Voice and result
     self.voicePopup = [OVPopup popup];
-    [self.voicePopup addItemWithTitle:L(@"Built-in voice")];
+    [self.voicePopup addItemWithTitle:[OVVox selected] ? L(@"New voice from a description") : L(@"Built-in voice")];
     for (OVVoice *v in [OVVoices shared].all) {
-        if (!v.ready) continue;
+        if (!v.ready && !(([OVVox selected] || [[NSUserDefaults.standardUserDefaults stringForKey:@"speechEngine"] isEqual:@"more"]) && [OVVox canUse:v])) continue;
         [self.voicePopup addItemWithTitle:v.name];
         self.voicePopup.lastItem.representedObject = v.identifier;
     }
     self.languagePopup = [OVPopup popup];
     [self.languagePopup addItemWithTitle:L(@"Detect automatically")];
     self.languagePopup.lastItem.representedObject = @"auto";
-    for (NSString *c in [OVLocale pinnedSpeechLanguages]) {
-        [self.languagePopup addItemWithTitle:[OVLocale nameForLanguage:c]];
-        self.languagePopup.lastItem.representedObject = c;
-    }
+    [self.languagePopup.menu addItem:NSMenuItem.separatorItem];
+    NSArray *pinned = [OVLocale pinnedSpeechLanguages];
+    for (NSString *c in pinned) [self.languagePopup.menu addItemWithTitle:[OVLocale nameForLanguage:c] action:nil keyEquivalent:@""].representedObject = c;
+    [self.languagePopup.menu addItem:NSMenuItem.separatorItem];
+    for (NSString *c in [OVLocale speechLanguages])
+        if (![pinned containsObject:c]) [self.languagePopup.menu addItemWithTitle:[OVLocale nameForLanguage:c] action:nil keyEquivalent:@""].representedObject = c;
     self.presetPopup = [OVPopup popup];
     [self.presetPopup addItemWithTitle:L(@"No preset")];
     for (NSDictionary *c in [[OVBatchAppEnvironment new] presetChoices]) {

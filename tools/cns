@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""cns: speak with Clone'n'Speak from the terminal, through its local API (Python 3.9+, no packages).
+
+  cns say "Hello" --voice "Anna" -o hello.wav     # .wav, .flac or .m4a; without -o it is played
+  echo "Hello" | cns say --voice "Anna"
+  cns voices | cns status | cns version
+
+The key comes from the CNS_KEY variable, or is asked for (API page of the app: Copy). It is never taken as an
+argument: arguments are visible to every program through `ps`.
+Exit codes: 0 done, 1 failed, 2 the app is closed or its API is off, 3 no key or a wrong one, 64 wrong usage.
+"""
+import argparse
+import getpass
+import http.client
+import json
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+FAILED, CLOSED, NO_KEY, USAGE = 1, 2, 3, 64
+FORMATS = (".wav", ".flac", ".m4a")
+CLOSED_TEXT = ("Clone'n'Speak is not running, or its local API is off. "
+               "Open the app, go to API & Bridge and switch on Enable local API.")
+
+
+class Stop(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):          # argparse would exit with 2, which here means "the app is closed"
+        self.print_usage(sys.stderr)
+        raise Stop(USAGE, message)
+
+
+def support():
+    """The folder of the Windows and Linux app (desktop/app/store.py)."""
+    home = os.environ.get("CNS_HOME")
+    if home:
+        return os.path.abspath(os.path.expanduser(home))
+    if sys.platform == "win32":
+        return os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/AppData/Local"), "CloneNSpeak")
+    return os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "clonenspeak")
+
+
+def port():
+    value = os.environ.get("CNS_PORT")
+    if not value:
+        try:
+            if sys.platform == "darwin":
+                with open(os.path.expanduser("~/Library/Preferences/com.clonenspeak.mac.plist"), "rb") as f:
+                    value = plistlib.load(f).get("apiPort")
+            else:
+                with open(os.path.join(support(), "settings.json"), encoding="utf-8") as f:
+                    value = json.load(f).get("apiPort")
+        except Exception:
+            value = None
+    try:
+        value = int(value or 18777)
+    except (TypeError, ValueError):
+        raise Stop(USAGE, "CNS_PORT must be a number.")
+    if not 0 < value < 65536:
+        raise Stop(USAGE, "CNS_PORT must be a port number.")
+    return value
+
+
+def read_key():
+    key = os.environ.get("CNS_KEY", "").strip()
+    if not key:
+        try:                            # without a terminal getpass would read the text meant to be spoken
+            os.close(os.open("CONIN$" if sys.platform == "win32" else "/dev/tty", os.O_RDWR))
+        except OSError:
+            raise Stop(NO_KEY, "No key. Set CNS_KEY to the key from the app: API & Bridge, API key, Copy.")
+        try:
+            key = getpass.getpass("API key (in the app: API & Bridge, API key, Copy), then paste it here: ").strip()
+        except EOFError:
+            key = ""
+    if not re.fullmatch(r"[\x21-\x7e]{1,512}", key):    # http.client would print a bad header, key and all
+        raise Stop(NO_KEY, "That is not a key. Copy it again: API & Bridge, API key, Copy.")
+    return key
+
+
+class App:
+    """One request to the app on this computer.  http.client on purpose: no proxy and no redirect ever sees the key."""
+
+    def __init__(self):
+        self.port, self.key = port(), None
+
+    def request(self, method, path, body=None, wait=30):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            try:
+                if not self.key:        # asked only when the app answers; the server drops a silent connection
+                    c.connect()         # after a few seconds, so the key is not waited for on an open one
+                    c.close()
+                    self.key = read_key()
+                c.connect()
+            except OSError:
+                raise Stop(CLOSED, CLOSED_TEXT)
+            headers = {"Authorization": "Bearer " + self.key}
+            if body is not None:
+                body = json.dumps(body).encode("ascii")
+                headers["Content-Type"] = "application/json"
+            c.sock.settimeout(wait)     # speaking takes as long as it takes; Ctrl-C stops the task in the app
+            try:
+                c.request(method, path, body, headers)
+                r = c.getresponse()
+                data = r.read()
+            except (OSError, http.client.HTTPException):
+                raise Stop(CLOSED, "Clone'n'Speak did not answer: it may have been closed, or its API switched off.")
+            if r.status != 200:
+                raise Stop(NO_KEY if r.status == 401 else FAILED, problem(r.status, data))
+            return data
+        finally:
+            c.close()
+
+    def get(self, path, field):
+        try:
+            return list(json.loads(self.request("GET", path))[field])
+        except (ValueError, KeyError, TypeError):
+            raise Stop(FAILED, "Unexpected answer on port %d: is it Clone'n'Speak, and up to date?" % self.port)
+
+
+def problem(status, data):
+    if status == 401:
+        return "The key was refused. Copy the current one: API & Bridge, API key, Copy."
+    try:
+        error = json.loads(data)["error"]
+        text = error["message"] if isinstance(error, dict) else str(error)
+    except (ValueError, KeyError, TypeError):
+        text = "HTTP %d" % status
+    return printable(text)
+
+
+def printable(s):
+    """Names and messages come from outside: nothing in them may drive the terminal."""
+    return "".join(c if c.isprintable() else " " for c in str(s))
+
+
+def version():
+    here = os.path.dirname(os.path.realpath(__file__))
+    for path in (os.path.join(here, "Info.plist"), os.path.join(here, "..", "Info.plist"), os.path.join(here, "..", "Sources", "Info.plist")):
+        try:
+            with open(path, "rb") as f:
+                return plistlib.load(f)["CFBundleShortVersionString"]
+        except (OSError, KeyError, ValueError):
+            pass
+    return "unknown"
+
+
+def decode(data):
+    """Piped text is UTF-8; a Windows console pipes its own code page instead."""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("oem" if sys.platform == "win32" else "utf-8", "replace")
+
+
+def say(args):
+    fmt = "wav"
+    if args.output:
+        ext = os.path.splitext(args.output)[1].lower()
+        if ext not in FORMATS:
+            raise Stop(USAGE, "-o must end in .wav, .flac or .m4a.")
+        fmt = ext[1:]
+    text = " ".join(args.text)
+    if text in ("", "-"):
+        if text == "" and sys.stdin.isatty():
+            raise Stop(USAGE, 'Give the text: cns say "Hello" --voice NAME, or pipe it in.')
+        text = decode(sys.stdin.buffer.read())
+    if not text.strip():
+        raise Stop(USAGE, "The text is empty.")
+    if not args.voice and not args.designed:
+        raise Stop(USAGE, "Give --voice NAME or --designed ID.")
+    body = {"model": args.model, "input": text, "response_format": fmt}
+    if args.voice:
+        body["voice"] = args.voice
+    else:
+        body["designedId"] = args.designed
+    if args.speed is not None:
+        body["speed"] = args.speed
+    if args.instructions:
+        body["instructions"] = args.instructions
+    if args.language:
+        body["language"] = args.language
+    if args.mood:
+        body["mood"] = args.mood
+    audio = App().request("POST", "/v1/audio/speech", body, wait=None)
+    if args.output:
+        save(args.output, audio)
+        return
+    player = None if sys.platform == "win32" else player_command()
+    with tempfile.TemporaryDirectory(prefix="cns-") as folder:
+        path = os.path.join(folder, "speech.wav")
+        save(path, audio)
+        if sys.platform == "win32":
+            import winsound
+            try:
+                winsound.PlaySound(path, winsound.SND_FILENAME)
+            except RuntimeError:
+                raise Stop(FAILED, "The audio could not be played.")
+        elif subprocess.call(player + [path]):
+            raise Stop(FAILED, "The audio could not be played.")
+
+
+def design(args):
+    body = {"description": args.description, "count": args.count}
+    if args.language:
+        body["language"] = args.language
+    answer = decode(App().request("POST", "/v1/voices/design", body, wait=None))
+    import base64
+    import json
+    os.makedirs(args.output, exist_ok=True)
+    for v in json.loads(answer)["voices"]:
+        if not re.fullmatch(r"d[0-9]{1,24}", str(v["id"])):
+            raise Stop(FAILED, "The app answered with a bad id.")
+        path = os.path.join(args.output, v["id"] + ".wav")
+        save(path, base64.b64decode(v["audio"]))
+        print("%s\t%s" % (v["id"], path))
+
+
+def player_command():
+    names = ["afplay"] if sys.platform == "darwin" else ["paplay", "pw-play", "aplay", "ffplay"]
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return [found] + (["-nodisp", "-autoexit", "-loglevel", "error"] if name == "ffplay" else [])
+    raise Stop(FAILED, "%s was not found: save the audio with -o instead." % names[0])
+
+
+def save(path, data):
+    """Whole or not at all: an earlier file of this name stays until the new one is complete."""
+    try:
+        fd, part = tempfile.mkstemp(prefix=".cns-", dir=os.path.dirname(os.path.abspath(path)))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                mask = os.umask(0)
+                os.umask(mask)
+                os.chmod(part, 0o666 & ~mask)
+                f.write(data)
+            os.replace(part, path)
+        finally:
+            if os.path.exists(part):
+                os.unlink(part)
+    except OSError as e:
+        raise Stop(FAILED, "Cannot write %s: %s" % (printable(path), e.strerror))
+
+
+def voices(args):
+    for v in App().get("/v1/audio/voices", "voices"):
+        print("%s\t%s" % (printable(v.get("name") or v.get("id")), printable(v.get("language") or "")))
+
+
+def status(args):
+    app = App()
+    count = len(app.get("/v1/audio/voices", "voices"))
+    engines = ", ".join(printable(m.get("id")) for m in app.get("/v1/models", "data"))
+    print("Clone'n'Speak is running: http://127.0.0.1:%d" % app.port)
+    print("Voices: %d" % count)
+    print("Engines: %s" % engines)
+
+
+def parse(argv):
+    p = Parser(prog="cns", description="Speak with Clone'n'Speak from the terminal. The key is read from CNS_KEY.",
+               allow_abbrev=False)
+    sub = p.add_subparsers(dest="command", metavar="say | design | voices | status | version")
+    s = sub.add_parser("say", help="speak a text", allow_abbrev=False)
+    s.add_argument("text", nargs="*", help="the text; without it, or with -, it is read from stdin")
+    s.add_argument("--voice", help="a voice name (see: cns voices)")
+    s.add_argument("--designed", help="an id printed by: cns design")
+    s.add_argument("-o", "--output", help="save to a .wav, .flac or .m4a file instead of playing")
+    s.add_argument("--speed", type=float, help="0.5 to 2.0")
+    s.add_argument("--instructions", help="how to say it (VoxCPM2)")
+    s.add_argument("--language", help="of the text: en, de, uk …; without it a Mac finds it in the text")
+    s.add_argument("--mood", help="cheerful, calm, angry, scared, sarcastic …; the voice's recording of it is used when there is one. "
+                   "In the text, [angry] or [sad] set the emotion of what follows")
+    s.add_argument("--model", default="tts-1", help="omnivoice or voxcpm2; default: the app's engine")
+    s.set_defaults(run=say)
+    d = sub.add_parser("design", help="make new voices from a description", allow_abbrev=False)
+    d.add_argument("description", help="for example: a middle-aged man, deep calm voice")
+    d.add_argument("-o", "--output", default=".", help="folder for their samples")
+    d.add_argument("--count", type=int, default=3, choices=(1, 2, 3))
+    d.add_argument("--language", help="of the sample phrase: en, de, ru …")
+    d.set_defaults(run=design)
+    sub.add_parser("voices", help="list your voices").set_defaults(run=voices)
+    sub.add_parser("status", help="is the app ready").set_defaults(run=status)
+    sub.add_parser("version", help="print the version").set_defaults(run=lambda a: print("cns " + version()))
+    args = p.parse_args(argv)
+    if not args.command:
+        p.error("give a command")
+    return args
+
+
+def main(argv):
+    for stream in (sys.stdout, sys.stderr):    # voice names in any alphabet, whatever the locale says
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    try:
+        args = parse(argv)
+        args.run(args)
+        return 0
+    except Stop as e:
+        print("cns: %s" % e, file=sys.stderr)
+        return e.code
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -11,16 +11,20 @@ extern NSNotificationName const OVHistoryDidChangeNotification;
 
 /// A cloned voice: folder with meta.plist, reference.wav and prompt.pt.
 @interface OVVoice : NSObject
-@property (copy) NSString *identifier, *folder, *name, *refText;
+@property (copy) NSString *identifier, *name, *refText;
+@property (nonatomic, copy) NSString *folder;      // as it stands now: voice folders are renamed after their voices
 @property (nullable, copy) NSString *language;   // language spoken in the sample (e.g. "uk"); nil = unknown
 @property BOOL languageAuto;                      // the language is detected from the sample, not picked by hand
 @property BOOL accented;                          // the sample has a noticeable accent: its own language is adapted too
+@property (nullable, copy) NSString *design;      // the description VoxCPM2 made this voice from (meta.plist "design", as on Windows and Linux)
 @property (copy) NSDate *created;
 @property double seconds;
 @property (readonly) NSString *referencePath, *promptPath;
 @property (readonly) BOOL ready;
 /// {prompt, audio, ref_text} for the worker (it re-encodes the sample if the prompt is missing).
 @property (readonly) NSDictionary *workerSpec;
+/// What studio sound did to the sample: @{@"done": keys, @"before": path, @"after": path}; nil when it did nothing.
+@property (readonly, nullable) NSDictionary *studio;
 /// Same, for speech in `language`: when it differs from the sample's language (and accent removal is on),
 /// the worker is told where to keep the prompt it adapts to that language.
 - (NSDictionary *)workerSpecForLanguage:(nullable NSString *)language;
@@ -47,6 +51,9 @@ extern NSNotificationName const OVHistoryDidChangeNotification;
 - (BOOL)moodReady:(NSString *)mood;               // and its voice profile is made
 /// {prompt, audio, ref_text} of the mood's sample for the worker; nil when the voice has no usable sample for it.
 - (nullable NSDictionary *)workerSpecForMood:(nullable NSString *)mood;
+/// The same for speaking `language`: in another language than the voice's the accent is removed here too — a native
+/// narrator reads in this mood and takes the voice of the mood's recording.
+- (nullable NSDictionary *)workerSpecForMood:(nullable NSString *)mood language:(nullable NSString *)language;
 /// Copies `path` in as the mood's sample (the old profile goes; it is made again by a clone); YES when copied.
 - (BOOL)setMoodSample:(NSString *)path mood:(NSString *)mood;
 - (void)removeMood:(NSString *)mood;
@@ -59,6 +66,13 @@ extern NSNotificationName const OVHistoryDidChangeNotification;
 - (void)reload;
 - (OVVoice *)createNamed:(NSString *)name;
 - (void)remove:(OVVoice *)v;
+/// Says that a task is reading voice files now: folders are not renamed then. Set by the app.
+@property (nullable, copy) BOOL (^busy)(void);
+/// Renames voice folders to the names of their voices (not while busy); what cannot be renamed stays and is tried next time.
+- (void)tidy;
+@property (readonly) BOOL needsTidy;
+/// A task request with paths into voice folders renamed since it was made (a retry) pointed at them again.
+- (NSDictionary *)relocate:(NSDictionary *)request;
 - (nullable OVVoice *)voiceWithId:(NSString *)identifier;
 @end
 
@@ -76,6 +90,9 @@ extern NSNotificationName const OVHistoryDidChangeNotification;
 /// `exportedPath`: the copy in `formatId` next to the master (nil for WAV). `formatId` is an OVExport identifier ("wav" for old entries).
 @property (nullable, copy) NSString *originalPath, *exportedPath;
 @property (nonatomic, copy) NSString *formatId;
+@property (nullable, copy) NSString *engine, *language;   // "voxcpm2" for the second engine; the language it was spoken in
+@property (nullable, copy) NSString *instruction;         // VoxCPM2: the words the voice was described with or told how to speak
+@property (nullable, copy) NSString *subtitlesPath;       // <name>.srt next to the take (.vtt and .words.json too), nil = not made
 /// What Reveal and drag hand out: the exported copy when there is one, else the master.
 @property (readonly) NSString *deliveryPath;
 @end
@@ -115,9 +132,16 @@ double OVAudioDuration(NSString *path);
 + (nullable NSDictionary *)modelSpec;
 /// Generation params sent with synth (expert values from Settings + the voice style of the Speech page).
 + (NSDictionary *)generationParams;
+/// "File loudness": 0 keeps the sound as it is, else the target in LUFS (-16 or -23).
++ (NSInteger)fileLoudness;
 /// Voice style presets: @[@{@"id", @"emoji", @"title", values…}], the first one is neutral.
 + (NSArray<NSDictionary *> *)moods;
 + (void)applyMood:(NSString *)identifier;
+/// A voice speaking from its own recording of `mood` gets no sliders of that mood on top (likeness fell from 0.54 to 0.25):
+/// `params` whose "style" is that preset come back with a neutral one; sliders set otherwise stay.
++ (NSDictionary *)params:(NSDictionary *)params overRecordingOfMood:(nullable NSString *)mood;
+/// Asks OmniVoice for a mood it can only take from a sample: req "emotion" (and "emotion_words" for the user's own words).
++ (void)addEmotion:(NSMutableDictionary *)req mood:(nullable NSString *)mood;
 /// Whether any style control is away from neutral.
 + (BOOL)styleIsNeutral;
 /// Remove the accent of the sample's language when speaking another one.
